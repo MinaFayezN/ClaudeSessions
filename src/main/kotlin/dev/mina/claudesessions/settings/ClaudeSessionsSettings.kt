@@ -28,6 +28,12 @@ data class PinnedSessionState(
     var mode: PinMode = PinMode.ONCE
 )
 
+data class RecentlyClosedSessionState(
+    var sessionId: String = "",
+    var closedAtEpochMs: Long = 0L,
+    var title: String = ""
+)
+
 enum class HeaderDensity(
     val displayName: String,
     val headerHeightPx: Int,
@@ -84,7 +90,10 @@ class ClaudeSessionsSettings : PersistentStateComponent<ClaudeSessionsSettings.S
         var scrollbackLines: Int = DEFAULT_SCROLLBACK_LINES,
 
         // Pinned sessions to auto-open on next IDE/plugin launch
-        var pinnedSessions: MutableList<PinnedSessionState> = mutableListOf()
+        var pinnedSessions: MutableList<PinnedSessionState> = mutableListOf(),
+
+        // Recently closed sessions (most-recently closed first) for Recent Sessions ordering
+        var recentlyClosedSessions: MutableList<RecentlyClosedSessionState> = mutableListOf()
     )
 
     @Volatile
@@ -204,7 +213,53 @@ class ClaudeSessionsSettings : PersistentStateComponent<ClaudeSessionsSettings.S
         toOpen
     }
 
+    /**
+     * Records a session as closed so the Recent Sessions list orders the most recently closed
+     * sessions first.
+     */
+    fun recordClosedSession(
+        claudeSessionId: String,
+        title: String = "",
+        closedAtEpochMs: Long = System.currentTimeMillis()
+    ) {
+        synchronized(pinLock) {
+            val cleanId = claudeSessionId.trim()
+            if (cleanId.isEmpty()) return
+            myState.recentlyClosedSessions.removeIf { it.sessionId == cleanId }
+            myState.recentlyClosedSessions.add(
+                0,
+                RecentlyClosedSessionState(cleanId, closedAtEpochMs, title.trim())
+            )
+            while (myState.recentlyClosedSessions.size > MAX_RECENTLY_CLOSED) {
+                myState.recentlyClosedSessions.removeAt(myState.recentlyClosedSessions.lastIndex)
+            }
+        }
+    }
+
+    fun recentlyClosedTimestamps(): Map<String, Long> = synchronized(pinLock) {
+        if (myState.recentlyClosedSessions.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, Long>(myState.recentlyClosedSessions.size)
+        for (entry in myState.recentlyClosedSessions) {
+            if (entry.sessionId.isNotBlank()) {
+                map[entry.sessionId] = entry.closedAtEpochMs
+            }
+        }
+        map
+    }
+
+    fun recentlyClosedTitles(): Map<String, String> = synchronized(pinLock) {
+        if (myState.recentlyClosedSessions.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>(myState.recentlyClosedSessions.size)
+        for (entry in myState.recentlyClosedSessions) {
+            if (entry.sessionId.isNotBlank() && entry.title.isNotBlank()) {
+                map[entry.sessionId] = entry.title
+            }
+        }
+        map
+    }
+
     companion object {
+        const val MAX_RECENTLY_CLOSED = 60
         const val MIN_FONT_SIZE = 9
         const val MAX_FONT_SIZE = 28
         const val MIN_SCROLLBACK_LINES = 500

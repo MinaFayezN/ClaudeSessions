@@ -55,12 +55,14 @@
 ### 3.2 Embedded Session Search Popover (`SessionSearchPopup`)
 
 - **Trigger**: Click `Search` in the header bar or `Tools → Search Claude Sessions...`.
-- **Geometry**: `680px × 440px` native IntelliJ `JBPopup` anchored cleanly below the header bar (resizable, movable, focusable, Esc to dismiss, Enter to Resume selected).
-- **Top Search Bar**: Instant debounced (180ms) `SearchTextField` + segmented scope pills (`This Project` | `All Projects`) + time filter (`Any` | `7d` | `30d`).
-- **Result Rows**: Rich 3-line cards in a scrollable list:
-  - **Row 1**: Session title (first prompt, bold) + right-aligned date, git branch chip, hit count badge, and a crisp **`Resume`** CTA button.
-  - **Row 2**: Highlighted match snippet showing **where the keyword exists** (`...before [keyword] after...` rendered with accent highlight).
-  - **Row 3**: Muted session ID prefix + working directory (`cwd`) + `Archived` tag if from `~/claude-archive/` (auto-restored on Resume!).
+- **Geometry**: `680px × 450px` native IntelliJ `JBPopup` anchored cleanly below the header bar (resizable, movable, focusable, Esc to dismiss, Enter to Resume selected).
+- **Ordering**: Recent mode orders **last-closed sessions first** (persisted in `ClaudeSessionsSettings`), followed by most recently modified transcripts.
+- **Top Search Bar**: Instant debounced (180ms) `SearchTextField` + scope selector (`This Project` | `All Projects`) + time filter (`Any time` | `7d` | `30d`).
+- **Result Rows**: Rich cards in a scrollable list:
+  - **Row 1**: Claude's official session name (`customTitle` / `aiTitle` / `agentName` / `summary` / `slug`, bold) + top-right primary blue **`Resume`** pill CTA.
+  - **Row 2**: Opening user prompt subtitle underneath Claude's main title (when distinct).
+  - **Row 3**: Highlighted match snippet showing **where the keyword exists** (`...before [keyword] after...` rendered with primary accent highlight).
+  - **Row 4**: Monospace metadata (`Closed Today` / date · hit count · branch · session ID prefix · `cwd`).
 
 ### 3.3 Collapsible Executive Dashboard (`ClaudeDashboardPanel`)
 

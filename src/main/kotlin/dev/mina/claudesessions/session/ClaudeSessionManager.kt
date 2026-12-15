@@ -230,6 +230,10 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             item
         }
 
+        ClaudeSessionsSettings.getInstance(project).recordClosedSession(
+            claudeSessionId = removed.claudeConversationId,
+            title = removed.customName ?: ""
+        )
         Disposer.dispose(removed)
         notifyListenersOnEdt()
     }
@@ -254,7 +258,16 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             }
             toRemove
         }
-        removed.forEach { Disposer.dispose(it) }
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val baseTime = System.currentTimeMillis()
+        removed.forEachIndexed { idx, item ->
+            settings.recordClosedSession(
+                claudeSessionId = item.claudeConversationId,
+                title = item.customName ?: "",
+                closedAtEpochMs = baseTime + idx
+            )
+            Disposer.dispose(item)
+        }
         notifyListenersOnEdt()
     }
 

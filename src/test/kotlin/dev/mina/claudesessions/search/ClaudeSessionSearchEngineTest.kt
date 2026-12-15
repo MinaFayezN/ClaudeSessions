@@ -155,4 +155,77 @@ class ClaudeSessionSearchEngineTest {
         assertTrue(html.contains("&lt;Auth&gt;"))
         assertTrue(Regex("<b style='color:#[0-9A-F]{6};'>refreshToken</b>").containsMatchIn(html))
     }
+
+    @Test
+    fun ordersRecentSessionsLastClosedFirstAndShowsClaudeTitleWithPromptPreview() {
+        val tempRoot = Files.createTempDirectory("claude-recent-order-test")
+        try {
+            val liveDir = Files.createDirectories(tempRoot.resolve("live/-workspace-demo"))
+            val archiveDir = Files.createDirectories(tempRoot.resolve("archive"))
+
+            val olderFile = liveDir.resolve("sess-older.jsonl")
+            val newerFile = liveDir.resolve("sess-newer.jsonl")
+
+            // Build a long transcript (> 100 lines) with ai-title appended at the tail
+            val longFiller = (1..95).joinToString("\n") { idx ->
+                """{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Step $idx completed"}]}}"""
+            }
+            Files.writeString(
+                olderFile,
+                """
+                {"type":"user","cwd":"/workspace/demo","gitBranch":"feat/auth","message":{"role":"user","content":"Please fix the oauth token refresh race condition"}}
+                $longFiller
+                {"type":"ai-title","sessionId":"sess-older","aiTitle":"Fix OAuth Refresh Race"}
+                """.trimIndent() + "\n"
+            )
+            Files.writeString(
+                newerFile,
+                """
+                {"type":"user","cwd":"/workspace/demo","gitBranch":"main","message":{"role":"user","content":"Update README badges and examples"}}
+                {"type":"custom-title","sessionId":"sess-newer","customTitle":"Polish README Docs"}
+                """.trimIndent() + "\n"
+            )
+
+            // Make newerFile have a newer mtime than olderFile
+            Files.setLastModifiedTime(olderFile, java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000L))
+            Files.setLastModifiedTime(newerFile, java.nio.file.attribute.FileTime.fromMillis(1_700_000_500_000L))
+
+            // Close olderFile MORE recently than newerFile -> Recent must list olderFile FIRST
+            val recentHits = ClaudeSessionSearchEngine.search(
+                query = ClaudeSessionSearchEngine.SearchQuery(
+                    text = "",
+                    scope = ClaudeSessionSearchEngine.SearchScope.ALL_PROJECTS,
+                    recentlyClosedOrder = mapOf(
+                        "sess-older" to 1_700_001_000_000L,
+                        "sess-newer" to 1_700_000_800_000L
+                    )
+                ),
+                liveProjectsDir = tempRoot.resolve("live"),
+                archiveProjectsDir = archiveDir
+            )
+
+            assertEquals(listOf("sess-older", "sess-newer"), recentHits.map { it.sessionId })
+            assertEquals("Fix OAuth Refresh Race", recentHits[0].title)
+            assertEquals("Please fix the oauth token refresh race condition", recentHits[0].promptPreview)
+            assertTrue(recentHits[0].formattedDate().startsWith("Closed "))
+            assertEquals("Polish README Docs", recentHits[1].title)
+            assertEquals("Update README badges and examples", recentHits[1].promptPreview)
+
+            // Keyword search returns Claude's official title, prompt preview, AND matched snippet
+            val searchHits = ClaudeSessionSearchEngine.search(
+                query = ClaudeSessionSearchEngine.SearchQuery(
+                    text = "race condition",
+                    scope = ClaudeSessionSearchEngine.SearchScope.ALL_PROJECTS
+                ),
+                liveProjectsDir = tempRoot.resolve("live"),
+                archiveProjectsDir = archiveDir
+            )
+            assertEquals(1, searchHits.size)
+            assertEquals("Fix OAuth Refresh Race", searchHits[0].title)
+            assertEquals("Please fix the oauth token refresh race condition", searchHits[0].promptPreview)
+            assertTrue(searchHits[0].matchedSnippet!!.contains("race condition", ignoreCase = true))
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
 }

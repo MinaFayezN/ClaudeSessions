@@ -84,4 +84,17 @@ class ClaudeSessionsSettingsTest {
         settings.unpin("uuid-perm")
         assertEquals(null, settings.pinModeFor("uuid-perm"))
     }
+
+    @Test
+    fun recordsRecentlyClosedSessionsNewestFirstAndDeduplicates() {
+        val settings = ClaudeSessionsSettings()
+        settings.recordClosedSession("sess-a", "First", closedAtEpochMs = 1000L)
+        settings.recordClosedSession("sess-b", "Second", closedAtEpochMs = 2000L)
+        settings.recordClosedSession("sess-a", "First Updated", closedAtEpochMs = 3000L)
+
+        val timestamps = settings.recentlyClosedTimestamps()
+        assertEquals(listOf("sess-a", "sess-b"), timestamps.keys.toList())
+        assertEquals(3000L, timestamps["sess-a"])
+        assertEquals("First Updated", settings.recentlyClosedTitles()["sess-a"])
+    }
 }

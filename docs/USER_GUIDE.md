@@ -27,11 +27,12 @@ All spend figures are computed **100% locally** from `~/.claude/projects` JSONL 
 
 ## Embedded Search & Recent Sessions
 
-- **Recent**: Opens your most recently updated Claude Code transcripts for the current project (or toggle **All projects**).
-- **Search**: Streams through local transcripts to find keyword matches with a highlighted snippet and one-click **Resume**.
+- **Recent**: Opens your recently used Claude Code transcripts ordered **last-closed session first**, followed by the most recently modified sessions for the current project (or toggle **All Projects**).
+- **Search**: Streams through local transcripts to find keyword matches with Claude's official session name as the main title, the opening prompt underneath, a highlighted snippet showing where the search term appears, and a primary **Resume** button.
 
 ## Pinning Sessions for Next Startup
 
-Right-click any session card to pin it:
-- **Pin for Next Startup Only**: Automatically resumes the session the next time you open the project and launch Claude Sessions, then removes the pin.
-- **Pin Permanently**: Automatically resumes the session on every startup until you unpin it.
+Right-click any session card (or click its pin pill) to pin or unpin live without closing the menu:
+- **Pin for Next Launch (`1×` Once)**: Amber pushpin badge & card border; automatically resumes the session on next launch and then removes the pin.
+- **Pin Permanently (`∞`)**: Blue filled pushpin badge & card border; automatically resumes the session on every launch until unpinned.
+- Both pin badges and live session statuses are also reflected in the **All Sessions count dropdown** (`N ▾`).

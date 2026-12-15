@@ -23,6 +23,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import dev.mina.claudesessions.search.ClaudeSessionSearchEngine
+import dev.mina.claudesessions.settings.ClaudeSessionsSettings
 import java.awt.BorderLayout
 import java.awt.Color
 import java.awt.Component
@@ -242,12 +243,15 @@ object SessionSearchPopup {
 
             statusLabel.text = "Searching..."
 
+            val settings = ClaudeSessionsSettings.getInstance(project)
             val query = ClaudeSessionSearchEngine.SearchQuery(
                 text = queryText,
                 scope = scope,
                 timeRange = timeRange,
                 projectBasePath = project.basePath,
-                limit = 30
+                limit = 30,
+                recentlyClosedOrder = settings.recentlyClosedTimestamps(),
+                recentlyClosedTitles = settings.recentlyClosedTitles()
             )
 
             CompletableFuture.supplyAsync({
@@ -410,6 +414,17 @@ object SessionSearchPopup {
                 isOpaque = false
                 topRow.alignmentX = Component.LEFT_ALIGNMENT
                 add(topRow)
+
+                val promptPreview = hit.promptPreview
+                if (!promptPreview.isNullOrBlank()) {
+                    add(Box.createVerticalStrut(JBUI.scale(2)))
+                    val previewLabel = JBLabel(promptPreview).apply {
+                        font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
+                        foreground = SessionStatusStyle.TEXT_SECONDARY
+                        alignmentX = Component.LEFT_ALIGNMENT
+                    }
+                    add(previewLabel)
+                }
 
                 val snippet = hit.matchedSnippet
                 if (!snippet.isNullOrBlank()) {

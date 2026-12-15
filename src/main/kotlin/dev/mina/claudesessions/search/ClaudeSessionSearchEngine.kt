@@ -14,11 +14,14 @@ import dev.mina.claudesessions.settings.ClaudeCliLocator
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -53,12 +56,15 @@ object ClaudeSessionSearchEngine {
         val scope: SearchScope = SearchScope.CURRENT_PROJECT,
         val timeRange: TimeRange = TimeRange.ANY,
         val projectBasePath: String? = null,
-        val limit: Int = 30
+        val limit: Int = 30,
+        val recentlyClosedOrder: Map<String, Long> = emptyMap(),
+        val recentlyClosedTitles: Map<String, String> = emptyMap()
     )
 
     data class SearchHit(
         val sessionId: String,
         val title: String,
+        val promptPreview: String? = null,
         val matchedSnippet: String?,
         val matchedTerm: String?,
         val matchCount: Int,
@@ -66,16 +72,19 @@ object ClaudeSessionSearchEngine {
         val gitBranch: String?,
         val lastModifiedEpochMs: Long,
         val isArchived: Boolean,
-        val sourcePath: Path
+        val sourcePath: Path,
+        val closedAtEpochMs: Long? = null
     ) {
         fun formattedDate(zoneId: ZoneId = ZoneId.systemDefault()): String {
-            val date = Instant.ofEpochMilli(lastModifiedEpochMs).atZone(zoneId).toLocalDate()
+            val epoch = closedAtEpochMs ?: lastModifiedEpochMs
+            val date = Instant.ofEpochMilli(epoch).atZone(zoneId).toLocalDate()
             val today = LocalDate.now(zoneId)
-            return when {
+            val dateStr = when {
                 date == today -> "Today"
                 date == today.minusDays(1) -> "Yesterday"
                 else -> date.format(DATE_FORMATTER)
             }
+            return if (closedAtEpochMs != null) "Closed $dateStr" else dateStr
         }
     }
 
@@ -108,13 +117,20 @@ object ClaudeSessionSearchEngine {
             archiveProjectsDir = archiveProjectsDir,
             scope = query.scope,
             projectBasePath = query.projectBasePath,
-            cutoffMs = cutoffMs
+            cutoffMs = cutoffMs,
+            recentlyClosedOrder = query.recentlyClosedOrder,
+            prioritizeRecentlyClosed = terms.isEmpty()
         )
 
         val results = ArrayList<SearchHit>(query.limit.coerceAtLeast(1))
         for (candidate in candidates) {
             if (results.size >= query.limit) break
-            val hit = inspectSessionFile(candidate, terms)
+            val hit = inspectSessionFile(
+                candidate = candidate,
+                terms = terms,
+                closedAtEpochMs = query.recentlyClosedOrder[candidate.sessionId],
+                pluginTitle = query.recentlyClosedTitles[candidate.sessionId]
+            )
             if (hit != null) {
                 results.add(hit)
             }
@@ -176,7 +192,9 @@ object ClaudeSessionSearchEngine {
         archiveProjectsDir: Path,
         scope: SearchScope,
         projectBasePath: String?,
-        cutoffMs: Long?
+        cutoffMs: Long?,
+        recentlyClosedOrder: Map<String, Long>,
+        prioritizeRecentlyClosed: Boolean
     ): List<CandidateFile> {
         val bySessionId = LinkedHashMap<String, CandidateFile>()
         val encodedProject = if (scope == SearchScope.CURRENT_PROJECT && !projectBasePath.isNullOrBlank()) {
@@ -188,7 +206,15 @@ object ClaudeSessionSearchEngine {
         scanRoot(liveProjectsDir, isArchived = false, encodedProject, cutoffMs, bySessionId)
         scanRoot(archiveProjectsDir, isArchived = true, encodedProject, cutoffMs, bySessionId)
 
-        return bySessionId.values.sortedByDescending { it.lastModifiedMs }
+        return if (prioritizeRecentlyClosed && recentlyClosedOrder.isNotEmpty()) {
+            bySessionId.values.sortedWith(
+                compareByDescending<CandidateFile> { recentlyClosedOrder.containsKey(it.sessionId) }
+                    .thenByDescending { recentlyClosedOrder[it.sessionId] ?: Long.MIN_VALUE }
+                    .thenByDescending { it.lastModifiedMs }
+            )
+        } else {
+            bySessionId.values.sortedByDescending { it.lastModifiedMs }
+        }
     }
 
     private fun scanRoot(
@@ -246,9 +272,67 @@ object ClaudeSessionSearchEngine {
         }
     }
 
+    private data class ClaudeTitleFields(
+        var customTitle: String? = null,
+        var aiTitle: String? = null,
+        var agentName: String? = null,
+        var summary: String? = null,
+        var slug: String? = null
+    )
+
+    private fun extractClaudeTitleFieldsFromLine(line: String, out: ClaudeTitleFields) {
+        if (line.contains("\"customTitle\"")) {
+            cleanPromptTitle(HookPayloadParser.extractStringField(line, "customTitle"))?.let { out.customTitle = it }
+        }
+        if (line.contains("\"aiTitle\"")) {
+            cleanPromptTitle(HookPayloadParser.extractStringField(line, "aiTitle"))?.let { out.aiTitle = it }
+        }
+        if (line.contains("\"agentName\"")) {
+            cleanPromptTitle(HookPayloadParser.extractStringField(line, "agentName"))?.let { out.agentName = it }
+        }
+        if (line.contains("\"type\":\"summary\"") || line.contains("\"type\": \"summary\"")) {
+            cleanPromptTitle(HookPayloadParser.extractStringField(line, "summary"))?.let { out.summary = it }
+        }
+        if (out.slug == null && line.contains("\"slug\"")) {
+            HookPayloadParser.extractStringField(line, "slug")?.takeIf { it.isNotBlank() }?.let { out.slug = it }
+        }
+    }
+
+    /**
+     * Reads up to the last 128KB of a session JSONL file in O(1) to capture Claude Code's latest
+     * `custom-title`, `ai-title`, `agent-name`, or `summary` records appended later in the session.
+     */
+    private fun scanTailForClaudeTitles(path: Path, out: ClaudeTitleFields) {
+        try {
+            FileChannel.open(path, StandardOpenOption.READ).use { channel ->
+                val size = channel.size()
+                if (size <= 0L) return
+                val bytesToRead = minOf(size, TAIL_TITLE_SCAN_BYTES).toInt()
+                val startPos = size - bytesToRead
+                val buffer = ByteBuffer.allocate(bytesToRead)
+                var pos = startPos
+                while (buffer.hasRemaining()) {
+                    val read = channel.read(buffer, pos)
+                    if (read <= 0) break
+                    pos += read
+                }
+                val text = String(buffer.array(), 0, buffer.position(), StandardCharsets.UTF_8)
+                val firstNewline = if (startPos > 0L) text.indexOf('\n') else -1
+                val slice = if (firstNewline >= 0) text.substring(firstNewline + 1) else text
+                for (line in slice.lineSequence()) {
+                    extractClaudeTitleFieldsFromLine(line, out)
+                }
+            }
+        } catch (e: Exception) {
+            logger.debug("Tail title scan skipped for $path", e)
+        }
+    }
+
     private fun inspectSessionFile(
         candidate: CandidateFile,
-        terms: List<String>
+        terms: List<String>,
+        closedAtEpochMs: Long? = null,
+        pluginTitle: String? = null
     ): SearchHit? {
         var firstPrompt: String? = null
         var cwd: String? = null
@@ -257,12 +341,16 @@ object ClaudeSessionSearchEngine {
         var bestSnippet: String? = null
         var bestTerm: String? = null
         val matchedTermsInSession = if (terms.isNotEmpty()) HashSet<String>(terms.size) else null
+        val claudeTitles = ClaudeTitleFields()
+        var stoppedEarly = false
 
         try {
             openLenientUtf8Reader(candidate.path).use { reader ->
                 var linesScannedForEmptyQuery = 0
                 while (true) {
                     val line = reader.readLine() ?: break
+
+                    extractClaudeTitleFieldsFromLine(line, claudeTitles)
 
                     if (cwd == null && line.contains("\"cwd\"")) {
                         cwd = HookPayloadParser.extractStringField(line, "cwd")
@@ -280,9 +368,11 @@ object ClaudeSessionSearchEngine {
                     }
 
                     if (terms.isEmpty()) {
-                        // Fast path for Recent listing: stop once we have title, cwd, and branch.
+                        // Fast path for Recent listing: stop header scan once we have prompt + cwd,
+                        // then run O(1) tail scan for Claude's latest aiTitle / customTitle.
                         linesScannedForEmptyQuery++
                         if ((firstPrompt != null && cwd != null) || linesScannedForEmptyQuery >= MAX_HEADER_SCAN_LINES) {
+                            stoppedEarly = true
                             break
                         }
                     } else {
@@ -320,19 +410,37 @@ object ClaudeSessionSearchEngine {
             return null
         }
 
+        if (stoppedEarly) {
+            scanTailForClaudeTitles(candidate.path, claudeTitles)
+        }
+
         if (terms.isNotEmpty() && (matchedTermsInSession?.size ?: 0) < terms.size) {
             return null
         }
 
-        val title = firstPrompt ?: "Session ${candidate.sessionId.take(8)}"
+        val claudeName = claudeTitles.customTitle
+            ?: claudeTitles.aiTitle
+            ?: claudeTitles.agentName
+            ?: claudeTitles.summary
+            ?: cleanPromptTitle(pluginTitle)
+            ?: claudeTitles.slug
+
+        val title = claudeName ?: firstPrompt ?: "Session ${candidate.sessionId.take(8)}"
+        val promptPreview = if (claudeName != null && firstPrompt != null && !firstPrompt.equals(claudeName, ignoreCase = true)) {
+            firstPrompt
+        } else {
+            null
+        }
+
         if (terms.isNotEmpty() && bestSnippet == null) {
-            bestSnippet = buildSnippetAround("$title ${cwd.orEmpty()} ${gitBranch.orEmpty()}", terms.first())
+            bestSnippet = buildSnippetAround("$title ${promptPreview.orEmpty()} ${cwd.orEmpty()} ${gitBranch.orEmpty()}", terms.first())
             bestTerm = terms.first()
         }
 
         return SearchHit(
             sessionId = candidate.sessionId,
             title = title,
+            promptPreview = promptPreview,
             matchedSnippet = bestSnippet,
             matchedTerm = bestTerm,
             matchCount = matchCount,
@@ -340,7 +448,8 @@ object ClaudeSessionSearchEngine {
             gitBranch = gitBranch,
             lastModifiedEpochMs = candidate.lastModifiedMs,
             isArchived = candidate.isArchived,
-            sourcePath = candidate.path
+            sourcePath = candidate.path,
+            closedAtEpochMs = closedAtEpochMs
         )
     }
 
@@ -423,6 +532,7 @@ object ClaudeSessionSearchEngine {
         Path.of(System.getProperty("user.home", "."), "claude-archive", "projects")
 
     private const val MAX_HEADER_SCAN_LINES = 80
+    private const val TAIL_TITLE_SCAN_BYTES = 128L * 1024L
     private const val MAX_TITLE_LEN = 88
     private const val SNIPPET_RADIUS = 52
 }

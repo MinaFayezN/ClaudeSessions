@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Recent Sessions Ordering & Claude Session Names**: Recent Sessions now list the **last-closed session first**, and both Recent and Search results display Claude Code's official session name (`customTitle` / `aiTitle` / `agentName` / `summary` / `slug`) as the primary title, the opening prompt underneath, and the highlighted keyword match snippet.
+- **Exact Stitch UI Alignment & Live Theme Parity**: Aligned Light/Dark tokens (`JBColor`), tab header pin pills (`1×` amber / `∞` blue) & card borders, live in-place pin context menu checkmarks, all-sessions count dropdown with live statuses & pins, and top-right primary `Resume` CTA in the Search/Recent popover.
+- **UI Geometry & E2E Behavioral Tests**: Added layout, offscreen paint, and end-to-end behavioral regression tests covering the right-click context menu, live pin sync, all header densities, dashboard, and last-closed recent ordering.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

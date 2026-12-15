@@ -278,6 +278,38 @@ class ClaudeSessionsUiBehaviorTest : BasePlatformTestCase() {
         assertEquals(1, escapeSent)
     }
 
+    fun testIdleWithBackgroundWorkRendersBgPillSubtitleAndDropdownIndicator() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val s1 = ClaudeSession(project, "Build Watcher", id = "bg-ui-1", testComponentOverride = JPanel())
+        manager.registerTestSession(s1, select = true)
+
+        // Main thread is IDLE, while 1 subagent + 1 background shell command are active (2 bg total)
+        manager.dispatchHookEventForTesting(
+            ClaudeHookEvent("bg-ui-1", 1, ClaudeHookEventType.SUBAGENT_START, detail = "Explore")
+        )
+        assertTrue(s1.stateMachine.updateBackgroundProcessCount(1))
+
+        val summary = manager.attentionSummary()
+        assertEquals(1, summary.backgroundWorkSessionsCount)
+
+        val headerBar = createTestHeaderBar(manager)
+        try {
+            headerBar.updateSessions(manager.sessions, manager.activeSessionId, summary)
+            layoutRecursively(headerBar, 1100, headerBar.preferredSize.height)
+
+            val headerTexts = collectLabelTexts(headerBar)
+            assertTrue("Header card should display '2 bg' pill, got $headerTexts", headerTexts.contains("2 bg"))
+            assertTrue("Header subtitle should display 'Idle · 2 bg', got $headerTexts", headerTexts.any { it.contains("Idle · 2 bg") })
+
+            val dropdownTexts = dropdownTextsFor(manager, s1)
+            assertTrue("Dropdown should display 'Idle · 2 bg', got $dropdownTexts", dropdownTexts.any { it.contains("Idle · 2 bg") })
+
+            renderOffscreen(headerBar)
+        } finally {
+            Disposer.dispose(headerBar)
+        }
+    }
+
     private fun createTestHeaderBar(manager: ClaudeSessionManager): SessionHeaderBar {
         return SessionHeaderBar(
             project = project,

@@ -247,4 +247,49 @@ class SessionStateMachineTest {
         assertTrue(sm.onHookEvent(event(ClaudeHookEventType.USER_PROMPT_SUBMIT, gen = 2), isCurrentlyViewed = true))
         assertEquals(SessionStatus.RUNNING, sm.status)
     }
+
+    @Test
+    fun tracksBackgroundSubagentsAndShellProcessesWhileMainThreadIsIdle() {
+        val sm = SessionStateMachine()
+        assertFalse(sm.hasBackgroundWork)
+        assertEquals(0, sm.backgroundWorkCount)
+
+        // Subagent starts while main thread runs, then main thread finishes -> IDLE with 1 bg task
+        assertTrue(sm.onHookEvent(event(ClaudeHookEventType.USER_PROMPT_SUBMIT), isCurrentlyViewed = true))
+        assertTrue(sm.onHookEvent(event(ClaudeHookEventType.SUBAGENT_START, detail = "Explore"), isCurrentlyViewed = true))
+        assertTrue(sm.onHookEvent(event(ClaudeHookEventType.STOP), isCurrentlyViewed = true))
+
+        assertEquals(SessionStatus.IDLE, sm.status)
+        assertTrue(sm.hasBackgroundWork)
+        assertEquals(1, sm.backgroundWorkCount)
+
+        // Background shell process also active -> 2 bg tasks total
+        assertTrue(sm.updateBackgroundProcessCount(1))
+        assertEquals(2, sm.backgroundWorkCount)
+        assertEquals(2, sm.snapshot().backgroundWorkCount)
+        assertTrue(sm.snapshot().hasBackgroundWork)
+
+        // Subagent stops -> 1 bg task remaining
+        assertTrue(sm.onHookEvent(event(ClaudeHookEventType.SUBAGENT_STOP), isCurrentlyViewed = true))
+        assertEquals(1, sm.backgroundWorkCount)
+
+        // Background shell exits -> 0 bg tasks
+        assertTrue(sm.updateBackgroundProcessCount(0))
+        assertFalse(sm.hasBackgroundWork)
+        assertEquals(0, sm.backgroundWorkCount)
+
+        // Process exit clears any remaining background work
+        sm.updateBackgroundProcessCount(2)
+        assertTrue(sm.hasBackgroundWork)
+        sm.onProcessExited(0)
+        assertFalse(sm.hasBackgroundWork)
+        assertEquals(0, sm.snapshot().backgroundWorkCount)
+    }
+
+    @Test
+    fun parsesBooleanRunInBackgroundFieldFromHookPayload() {
+        assertEquals(true, HookPayloadParser.extractBooleanField("""{"tool_name":"Bash","tool_input":{"run_in_background":true}}""", "run_in_background"))
+        assertEquals(false, HookPayloadParser.extractBooleanField("""{"tool_input":{"run_in_background": false}}""", "run_in_background"))
+        assertNull(HookPayloadParser.extractBooleanField("""{"tool_name":"Bash"}""", "run_in_background"))
+    }
 }

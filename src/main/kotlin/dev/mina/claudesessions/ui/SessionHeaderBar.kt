@@ -383,7 +383,7 @@ class SessionHeaderBar(
 
         verticalDivider.isVisible = currentSessions.isNotEmpty()
 
-        if (currentSummary.runningCount > 0) {
+        if (currentSummary.runningCount > 0 || currentSummary.backgroundWorkSessionsCount > 0) {
             if (!pulseTimer.isRunning) pulseTimer.start()
         } else {
             if (pulseTimer.isRunning) pulseTimer.stop()
@@ -968,7 +968,13 @@ class SessionHeaderBar(
                 }
 
                 override fun paintComponent(g: Graphics) {
-                    val icon = StatusDotIcon(snap.status, snap.exitCode, pulsePhase, sizePx = dotSize)
+                    val icon = StatusDotIcon(
+                        status = snap.status,
+                        exitCode = snap.exitCode,
+                        pulsePhase = pulsePhase,
+                        sizePx = dotSize,
+                        hasBackgroundWork = snap.hasBackgroundWork
+                    )
                     icon.paintIcon(this, g, 0, (height - icon.iconHeight) / 2)
                 }
             }
@@ -996,11 +1002,21 @@ class SessionHeaderBar(
                     showNativeCardContextMenu(session, this@SessionCard)
                 }
             }
+            val bgPill = if (snap.hasBackgroundWork) {
+                BackgroundWorkPill(snap.backgroundWorkCount)
+            } else {
+                null
+            }
             val titleRow = JPanel(BorderLayout(JBUI.scale(5), 0)).apply {
                 isOpaque = false
                 add(titleLabel, BorderLayout.CENTER)
-                if (pinPill != null) {
-                    add(pinPill, BorderLayout.EAST)
+                if (bgPill != null || pinPill != null) {
+                    val badges = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+                        isOpaque = false
+                        if (bgPill != null) add(bgPill)
+                        if (pinPill != null) add(pinPill)
+                    }
+                    add(badges, BorderLayout.EAST)
                 }
             }
 
@@ -1028,7 +1044,11 @@ class SessionHeaderBar(
                             } else {
                                 SessionStatusStyle.TEXT_SECONDARY
                             }
-                            SessionStatus.IDLE -> SessionStatusStyle.TEXT_SECONDARY
+                            SessionStatus.IDLE -> if (snap.hasBackgroundWork) {
+                                SessionStatusStyle.BACKGROUND_WORK_COLOR
+                            } else {
+                                SessionStatusStyle.TEXT_SECONDARY
+                            }
                         }
                     }
                     subtitleLabel = sub
@@ -1168,8 +1188,10 @@ class SessionHeaderBar(
                 SessionStatus.RUNNING ->
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Running..."
 
-                SessionStatus.IDLE ->
-                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+                SessionStatus.IDLE -> {
+                    val idleText = snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+                    if (snap.hasBackgroundWork) "$idleText · ${snap.backgroundWorkCount} bg" else idleText
+                }
 
                 SessionStatus.EXITED ->
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"
@@ -1194,7 +1216,13 @@ class SessionHeaderBar(
                 PinMode.PERMANENT -> " · Pinned permanently"
                 null -> ""
             }
-            return "${session.displayTitle} (${snap.status.displayName}$detail)$pinSuffix"
+            val bgSuffix = if (snap.hasBackgroundWork) {
+                val n = snap.backgroundWorkCount
+                " · $n background ${if (n == 1) "task" else "tasks"} running"
+            } else {
+                ""
+            }
+            return "${session.displayTitle} (${snap.status.displayName}$detail)$bgSuffix$pinSuffix"
         }
 
         override fun paintComponent(g: Graphics) {
@@ -1625,6 +1653,39 @@ class SessionHeaderBar(
     }
 
     /**
+     * Compact teal pill badge on session cards indicating active background shell/subagent work
+     * while the main Claude thread is Idle (or running).
+     */
+    internal class BackgroundWorkPill(count: Int) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(3), 0)) {
+        private val label = JBLabel("${count} bg").apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
+            foreground = SessionStatusStyle.BACKGROUND_WORK_COLOR
+        }
+
+        init {
+            isOpaque = false
+            border = JBUI.Borders.empty(1, 5, 1, 5)
+            toolTipText = "$count background ${if (count == 1) "task" else "tasks"} running"
+            add(label)
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val arc = JBUI.scale(8)
+                g2.color = SessionStatusStyle.BACKGROUND_WORK_BG
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                g2.color = SessionStatusStyle.BACKGROUND_WORK_BORDER
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    /**
      * Crisp, theme-aware pill badge on session cards and dropdown rows showing One-Time (`1×`, amber)
      * vs Permanent (`∞`, blue) pin status at a glance.
      */
@@ -1712,7 +1773,14 @@ class SessionHeaderBar(
             val isActive = value.id == activeSessionId
             val pinMode = pinModeProvider(value)
 
-            val dotLabel = JBLabel(StatusDotIcon(snap.status, snap.exitCode, sizePx = 14)).apply {
+            val dotLabel = JBLabel(
+                StatusDotIcon(
+                    status = snap.status,
+                    exitCode = snap.exitCode,
+                    sizePx = 14,
+                    hasBackgroundWork = snap.hasBackgroundWork
+                )
+            ).apply {
                 verticalAlignment = JBLabel.CENTER
             }
 
@@ -1752,8 +1820,10 @@ class SessionHeaderBar(
                     "Result ready"
                 SessionStatus.RUNNING ->
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Running..."
-                SessionStatus.IDLE ->
-                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+                SessionStatus.IDLE -> {
+                    val idleText = snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+                    if (snap.hasBackgroundWork) "$idleText · ${snap.backgroundWorkCount} bg" else idleText
+                }
                 SessionStatus.EXITED ->
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"
             }
@@ -1775,7 +1845,11 @@ class SessionHeaderBar(
                     } else {
                         secondaryFg
                     }
-                    SessionStatus.IDLE -> secondaryFg
+                    SessionStatus.IDLE -> if (snap.hasBackgroundWork) {
+                        SessionStatusStyle.BACKGROUND_WORK_COLOR
+                    } else {
+                        secondaryFg
+                    }
                 }
             }
 

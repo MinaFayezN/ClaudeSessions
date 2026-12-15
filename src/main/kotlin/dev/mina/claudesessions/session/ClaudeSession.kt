@@ -29,6 +29,7 @@ import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.swing.JComponent
 
 /**
@@ -58,6 +59,9 @@ class ClaudeSession(
 
     @Volatile
     private var isDisposed = false
+
+    private val baselineDescendantPids = ConcurrentHashMap.newKeySet<Long>()
+    private val trackedBackgroundPids = ConcurrentHashMap.newKeySet<Long>()
 
     @Volatile
     private var currentProcess: PtyProcess? = null
@@ -277,6 +281,80 @@ class ClaudeSession(
         val hookFile = currentHookSettingsFile
         currentHookSettingsFile = null
         hookServerRef?.deleteTempFile(hookFile)
+        baselineDescendantPids.clear()
+        trackedBackgroundPids.clear()
+    }
+
+    /**
+     * Captures the PIDs of long-lived helper children (e.g. MCP servers) while the session has no
+     * tracked background shell commands, so they are never falsely reported as background work.
+     */
+    fun captureBaselineDescendants() {
+        if (isDisposed || trackedBackgroundPids.isNotEmpty()) return
+        val proc = currentProcess ?: return
+        if (!proc.isAlive) return
+        try {
+            val alive = proc.toHandle().descendants()
+                .filter { it.isAlive }
+                .map { it.pid() }
+                .toList()
+            baselineDescendantPids.clear()
+            baselineDescendantPids.addAll(alive)
+        } catch (_: Exception) {
+            // Process may have exited concurrently
+        }
+    }
+
+    /**
+     * Scans descendant OS processes of this session's PTY for any surviving non-baseline child
+     * processes (background shell commands launched via `run_in_background` or `Ctrl+B`).
+     *
+     * @return true if the session's background work count changed.
+     */
+    fun scanBackgroundDescendants(): Boolean {
+        if (isDisposed) return false
+        val proc = currentProcess ?: return false
+        if (!proc.isAlive) {
+            trackedBackgroundPids.clear()
+            return stateMachine.updateBackgroundProcessCount(0)
+        }
+        return try {
+            val currentAlive = proc.toHandle().descendants()
+                .filter { it.isAlive }
+                .map { it.pid() }
+                .toList()
+                .toSet()
+            // Prune exited PIDs and add any newly surviving non-baseline PIDs
+            trackedBackgroundPids.retainAll(currentAlive)
+            for (pid in currentAlive) {
+                if (!baselineDescendantPids.contains(pid)) {
+                    trackedBackgroundPids.add(pid)
+                }
+            }
+            stateMachine.updateBackgroundProcessCount(trackedBackgroundPids.size)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Fast poll that only inspects already-tracked background PIDs (zero cost when idle).
+     */
+    fun pollTrackedBackgroundProcesses(): Boolean {
+        if (isDisposed || trackedBackgroundPids.isEmpty()) return false
+        val proc = currentProcess
+        if (proc == null || !proc.isAlive) {
+            trackedBackgroundPids.clear()
+            return stateMachine.updateBackgroundProcessCount(0)
+        }
+        return try {
+            trackedBackgroundPids.removeIf { pid ->
+                !ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+            }
+            stateMachine.updateBackgroundProcessCount(trackedBackgroundPids.size)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun terminateProcessTree(process: PtyProcess) {

@@ -9,7 +9,7 @@
 
 | Status | Visual Cue | Meaning |
 | --- | --- | --- |
-| **Idle** | Neutral dot | Ready at the prompt; latest response has already been viewed. |
+| **Idle** | Neutral dot (or pulsing teal halo + `N bg` pill) | Ready at the prompt; shows a teal **`N bg`** badge and `Idle · N bg` whenever background subagents or background shell commands are still running while the main thread is idle. |
 | **Running** | Animated blue dot | Claude is actively thinking or running tools. |
 | **Waiting for action** | Amber dot | Claude is waiting for your approval or reply. Clears immediately when you respond in the terminal. |
 | **Result ready** | Green dot | Claude finished while you were viewing another tab or coding. Clears to **Idle** the first time you switch to the tab. |

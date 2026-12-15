@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Background Work Indicator on Idle Sessions**: Tracks active Claude Code background subagents (`SubagentStart`/`SubagentStop`/`TaskCompleted` hooks) and baseline-filtered background shell child processes under each session's PTY. When the main thread is `Idle` with background work ongoing, the tab header and all-sessions dropdown show a pulsing teal halo around the Idle dot, a compact **`N bg`** badge pill, and `Idle · N bg` in the subtitle (and `N bg` in the Dashboard active breakdown).
+
 ### Changed
 - **Recent Sessions Ordering & Claude Session Names**: Recent Sessions now list the **last-closed session first**, and both Recent and Search results display Claude Code's official session name (`customTitle` / `aiTitle` / `agentName` / `summary` / `slug`) as the primary title, the opening prompt underneath, and the highlighted keyword match snippet.
 - **Exact Stitch UI Alignment & Live Theme Parity**: Aligned Light/Dark tokens (`JBColor`), tab header pin pills (`1×` amber / `∞` blue) & card borders, live in-place pin context menu checkmarks, all-sessions count dropdown with live statuses & pins, and top-right primary `Resume` CTA in the Search/Recent popover.

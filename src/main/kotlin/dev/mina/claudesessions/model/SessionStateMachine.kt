@@ -54,14 +54,28 @@ class SessionStateMachine(
     var lastActivityEpochMs: Long = stateEnteredEpochMs
         private set
 
+    @Volatile
+    private var activeSubagentCount: Int = 0
+
+    @Volatile
+    private var activeBackgroundProcessCount: Int = 0
+
+    val backgroundWorkCount: Int
+        get() = activeSubagentCount + activeBackgroundProcessCount
+
+    val hasBackgroundWork: Boolean
+        get() = backgroundWorkCount > 0 && status != SessionStatus.EXITED
+
     fun snapshot(): Snapshot = synchronized(lock) {
+        val bgCount = if (status == SessionStatus.EXITED) 0 else (activeSubagentCount + activeBackgroundProcessCount)
         Snapshot(
             status = status,
             statusDetail = statusDetail,
             exitCode = exitCode,
             generation = generation,
             stateEnteredEpochMs = stateEnteredEpochMs,
-            lastActivityEpochMs = lastActivityEpochMs
+            lastActivityEpochMs = lastActivityEpochMs,
+            backgroundWorkCount = bgCount
         )
     }
 
@@ -78,6 +92,7 @@ class SessionStateMachine(
 
         val previousStatus = status
         val previousDetail = statusDetail
+        val previousBgCount = activeSubagentCount + activeBackgroundProcessCount
 
         when (event.type) {
             ClaudeHookEventType.USER_PROMPT_SUBMIT -> {
@@ -96,6 +111,18 @@ class SessionStateMachine(
 
             ClaudeHookEventType.POST_TOOL_USE_FAILURE -> {
                 setStatusLocked(SessionStatus.RUNNING, "Handling tool error...")
+            }
+
+            ClaudeHookEventType.SUBAGENT_START -> {
+                activeSubagentCount += 1
+            }
+
+            ClaudeHookEventType.SUBAGENT_STOP -> {
+                activeSubagentCount = (activeSubagentCount - 1).coerceAtLeast(0)
+            }
+
+            ClaudeHookEventType.TASK_COMPLETED -> {
+                activeSubagentCount = (activeSubagentCount - 1).coerceAtLeast(0)
             }
 
             ClaudeHookEventType.PERMISSION_REQUEST -> {
@@ -132,6 +159,8 @@ class SessionStateMachine(
             }
 
             ClaudeHookEventType.SESSION_END -> {
+                activeSubagentCount = 0
+                activeBackgroundProcessCount = 0
                 setStatusLocked(SessionStatus.IDLE, null)
             }
 
@@ -141,7 +170,21 @@ class SessionStateMachine(
         }
 
         lastActivityEpochMs = clock()
-        return status != previousStatus || statusDetail != previousDetail
+        val newBgCount = activeSubagentCount + activeBackgroundProcessCount
+        return status != previousStatus || statusDetail != previousDetail || newBgCount != previousBgCount
+    }
+
+    /**
+     * Updates the number of active background shell processes detected under this session's PTY.
+     * Returns true if the background work count changed.
+     */
+    fun updateBackgroundProcessCount(count: Int): Boolean = synchronized(lock) {
+        if (status == SessionStatus.EXITED) return false
+        val clamped = count.coerceAtLeast(0)
+        if (activeBackgroundProcessCount == clamped) return false
+        activeBackgroundProcessCount = clamped
+        lastActivityEpochMs = clock()
+        true
     }
 
     /**
@@ -227,6 +270,8 @@ class SessionStateMachine(
         if (targetGen != generation) return false
         if (status == SessionStatus.EXITED) return false
         exitCode = code
+        activeSubagentCount = 0
+        activeBackgroundProcessCount = 0
         val detail = if (code == 0) "Exited cleanly" else "Exited (code $code)"
         setStatusLocked(SessionStatus.EXITED, detail)
         lastActivityEpochMs = clock()
@@ -245,6 +290,8 @@ class SessionStateMachine(
         lastActivityEpochMs = now
         status = SessionStatus.IDLE
         statusDetail = null
+        activeSubagentCount = 0
+        activeBackgroundProcessCount = 0
         generation
     }
 
@@ -254,8 +301,12 @@ class SessionStateMachine(
         val exitCode: Int?,
         val generation: Int,
         val stateEnteredEpochMs: Long,
-        val lastActivityEpochMs: Long
-    )
+        val lastActivityEpochMs: Long,
+        val backgroundWorkCount: Int = 0
+    ) {
+        val hasBackgroundWork: Boolean
+            get() = backgroundWorkCount > 0 && status != SessionStatus.EXITED
+    }
 
     companion object {
         private const val CTRL_C: Byte = 0x03

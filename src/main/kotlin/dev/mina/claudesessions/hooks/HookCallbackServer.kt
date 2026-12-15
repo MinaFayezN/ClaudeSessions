@@ -104,6 +104,9 @@ class HookCallbackServer(
             ClaudeHookEventType.PRE_TOOL_USE,
             ClaudeHookEventType.POST_TOOL_USE,
             ClaudeHookEventType.POST_TOOL_USE_FAILURE,
+            ClaudeHookEventType.SUBAGENT_START,
+            ClaudeHookEventType.SUBAGENT_STOP,
+            ClaudeHookEventType.TASK_COMPLETED,
             ClaudeHookEventType.PERMISSION_REQUEST,
             ClaudeHookEventType.NOTIFICATION,
             ClaudeHookEventType.STOP,
@@ -166,8 +169,10 @@ class HookCallbackServer(
             if (!sessionId.isNullOrBlank() && eventType != ClaudeHookEventType.UNKNOWN) {
                 val notificationType = HookPayloadParser.extractStringField(body, "notification_type")
                 val detail = HookPayloadParser.extractStringField(body, "tool_name")
+                    ?: HookPayloadParser.extractStringField(body, "agent_type")
                     ?: HookPayloadParser.extractStringField(body, "message")
                     ?: HookPayloadParser.extractStringField(body, "title")
+                val isBackground = HookPayloadParser.extractBooleanField(body, "run_in_background") == true
 
                 onEvent(
                     ClaudeHookEvent(
@@ -175,7 +180,8 @@ class HookCallbackServer(
                         generation = generation,
                         type = eventType,
                         notificationType = notificationType,
-                        detail = detail
+                        detail = detail,
+                        isBackground = isBackground
                     )
                 )
             }

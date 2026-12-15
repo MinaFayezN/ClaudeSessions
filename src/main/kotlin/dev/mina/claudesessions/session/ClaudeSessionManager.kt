@@ -17,8 +17,10 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.WindowManager
+import com.intellij.util.concurrency.AppExecutorUtil
 import dev.mina.claudesessions.hooks.HookCallbackServer
 import dev.mina.claudesessions.model.ClaudeHookEvent
+import dev.mina.claudesessions.model.ClaudeHookEventType
 import dev.mina.claudesessions.model.SessionStatus
 import dev.mina.claudesessions.settings.ClaudeCliLocator
 import dev.mina.claudesessions.settings.ClaudeSessionsSettings
@@ -26,6 +28,8 @@ import dev.mina.claudesessions.settings.PinMode
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -53,7 +57,8 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         val unreadCount: Int,
         val runningCount: Int,
         val exitedCount: Int,
-        val highestPriorityStatus: SessionStatus?
+        val highestPriorityStatus: SessionStatus?,
+        val backgroundWorkSessionsCount: Int = 0
     ) {
         val totalAttentionCount: Int
             get() = waitingCount + unreadCount
@@ -79,6 +84,14 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
 
     @Volatile
     private var isDisposed = false
+
+    private val backgroundPollFuture: ScheduledFuture<*> =
+        AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay(
+            { pollBackgroundWorkAcrossSessions() },
+            2L,
+            2L,
+            TimeUnit.SECONDS
+        )
 
     val sessions: List<ClaudeSession>
         get() = sessionsList.toList()
@@ -384,16 +397,21 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         var unread = 0
         var running = 0
         var exited = 0
+        var backgroundSessions = 0
         var highest: SessionStatus? = null
 
         for (session in sessionsList) {
-            val st = session.status
+            val snap = session.stateMachine.snapshot()
+            val st = snap.status
             when (st) {
                 SessionStatus.WAITING_FOR_ACTION -> waiting++
                 SessionStatus.UNREAD_RESULT -> unread++
                 SessionStatus.RUNNING -> running++
                 SessionStatus.EXITED -> exited++
                 SessionStatus.IDLE -> Unit
+            }
+            if (snap.hasBackgroundWork) {
+                backgroundSessions++
             }
             if (highest == null || st.attentionPriority > highest.attentionPriority) {
                 highest = st
@@ -405,7 +423,8 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             unreadCount = unread,
             runningCount = running,
             exitedCount = exited,
-            highestPriorityStatus = highest
+            highestPriorityStatus = highest,
+            backgroundWorkSessionsCount = backgroundSessions
         )
     }
 
@@ -418,11 +437,41 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         val session = sessionsList.firstOrNull { it.id == event.sessionId } ?: return
         val previousStatus = session.status
         val viewed = isSessionCurrentlyViewed(session.id)
-        if (session.stateMachine.onHookEvent(event, viewed)) {
+
+        // Capture idle helper PIDs (e.g. MCP servers) right before a tool executes so only genuine
+        // background shell commands are tracked after PostToolUse / Stop.
+        if (event.type == ClaudeHookEventType.PRE_TOOL_USE) {
+            session.captureBaselineDescendants()
+        }
+
+        var changed = session.stateMachine.onHookEvent(event, viewed)
+        if (event.type == ClaudeHookEventType.STOP ||
+            (event.type == ClaudeHookEventType.POST_TOOL_USE && event.isBackground) ||
+            (event.type == ClaudeHookEventType.NOTIFICATION && event.notificationType.equals("idle_prompt", ignoreCase = true))
+        ) {
+            if (session.scanBackgroundDescendants()) {
+                changed = true
+            }
+        }
+
+        if (changed) {
             val newStatus = session.status
             if (!viewed && newStatus != previousStatus && newStatus.needsAttention) {
                 maybeShowAttentionNotification(session, newStatus)
             }
+            notifyListenersOnEdt()
+        }
+    }
+
+    private fun pollBackgroundWorkAcrossSessions() {
+        if (isDisposed) return
+        var anyChanged = false
+        for (session in sessionsList) {
+            if (session.pollTrackedBackgroundProcesses()) {
+                anyChanged = true
+            }
+        }
+        if (anyChanged && !isDisposed) {
             notifyListenersOnEdt()
         }
     }
@@ -518,6 +567,7 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
 
     override fun dispose() {
         isDisposed = true
+        backgroundPollFuture.cancel(false)
         listeners.clear()
         val toDispose = sessionsList.toList()
         sessionsList.clear()

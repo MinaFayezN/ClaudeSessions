@@ -13,6 +13,9 @@ enum class ClaudeHookEventType(val wireName: String) {
     PRE_TOOL_USE("PreToolUse"),
     POST_TOOL_USE("PostToolUse"),
     POST_TOOL_USE_FAILURE("PostToolUseFailure"),
+    SUBAGENT_START("SubagentStart"),
+    SUBAGENT_STOP("SubagentStop"),
+    TASK_COMPLETED("TaskCompleted"),
     PERMISSION_REQUEST("PermissionRequest"),
     NOTIFICATION("Notification"),
     STOP("Stop"),
@@ -32,7 +35,8 @@ data class ClaudeHookEvent(
     val generation: Int,
     val type: ClaudeHookEventType,
     val notificationType: String? = null,
-    val detail: String? = null
+    val detail: String? = null,
+    val isBackground: Boolean = false
 )
 
 /**
@@ -113,5 +117,26 @@ object HookPayloadParser {
     internal fun unescapeJsonString(raw: String): String {
         if (!raw.contains('\\')) return raw
         return readJsonStringLiteral("$raw\"", 0, raw.length)
+    }
+
+    /**
+     * Stack-safe iterative extractor for JSON boolean fields (e.g. `"run_in_background": true`).
+     */
+    fun extractBooleanField(json: String?, fieldName: String): Boolean? {
+        if (json.isNullOrBlank()) return null
+        val needle = "\"$fieldName\""
+        var idx = json.indexOf(needle)
+        while (idx >= 0) {
+            var pos = idx + needle.length
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos < json.length && json[pos] == ':') {
+                pos++
+                while (pos < json.length && json[pos].isWhitespace()) pos++
+                if (json.startsWith("true", pos)) return true
+                if (json.startsWith("false", pos)) return false
+            }
+            idx = json.indexOf(needle, idx + needle.length)
+        }
+        return null
     }
 }

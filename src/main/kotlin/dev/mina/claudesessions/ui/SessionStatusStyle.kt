@@ -41,6 +41,9 @@ object SessionStatusStyle {
     val UNREAD_COLOR: Color = JBColor(Color(0x2E8540), Color(0x57AB5A))
     val RUNNING_COLOR: Color = JBColor(Color(0x3574F0), Color(0x548AF7))
     val IDLE_COLOR: Color = JBColor(Color(0x8C919B), Color(0x6F737A))
+    val BACKGROUND_WORK_COLOR: Color = JBColor(Color(0x0D9488), Color(0x2DD4BF))
+    val BACKGROUND_WORK_BG: Color = JBColor(Color(0x0D, 0x94, 0x88, 24), Color(0x2D, 0xD4, 0xBF, 36))
+    val BACKGROUND_WORK_BORDER: Color = JBColor(Color(0x0D, 0x94, 0x88, 130), Color(0x2D, 0xD4, 0xBF, 145))
     val EXITED_OK_COLOR: Color = JBColor(Color(0x8C919B), Color(0x6F737A))
     val EXITED_ERROR_COLOR: Color = JBColor(Color(0xC93C37), Color(0xE06C75))
 
@@ -168,7 +171,8 @@ class StatusDotIcon(
     private val status: SessionStatus,
     private val exitCode: Int? = null,
     private val pulsePhase: Double = 0.0,
-    private val sizePx: Int = 16
+    private val sizePx: Int = 16,
+    private val hasBackgroundWork: Boolean = false
 ) : Icon {
 
     override fun getIconWidth(): Int = sizePx
@@ -206,6 +210,15 @@ class StatusDotIcon(
                 }
 
                 SessionStatus.IDLE -> {
+                    if (hasBackgroundWork) {
+                        val bg = SessionStatusStyle.BACKGROUND_WORK_COLOR
+                        val alpha = (0.24 + 0.38 * (0.5 + 0.5 * sin(pulsePhase))).toFloat()
+                        g2.color = Color(bg.red, bg.green, bg.blue, (alpha * 255).toInt())
+                        g2.fillOval(x, y, sizePx, sizePx)
+                        g2.color = bg
+                        g2.stroke = BasicStroke(1.5f)
+                        g2.drawOval(x + 1, y + 1, sizePx - 2, sizePx - 2)
+                    }
                     g2.color = baseColor
                     g2.fillOval(x + inset, y + inset, innerSize, innerSize)
                 }

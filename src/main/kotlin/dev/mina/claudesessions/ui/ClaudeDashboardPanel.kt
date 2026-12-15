@@ -162,6 +162,7 @@ class ClaudeDashboardPanel(
             if (summary.unreadCount > 0) add("${summary.unreadCount} ready")
             val idleCount = sessions.count { it.status == SessionStatus.IDLE }
             if (idleCount > 0) add("$idleCount idle")
+            if (summary.backgroundWorkSessionsCount > 0) add("${summary.backgroundWorkSessionsCount} bg")
             if (summary.exitedCount > 0) add("${summary.exitedCount} exited")
         }.joinToString(" · ").ifEmpty { "No open sessions" }
 

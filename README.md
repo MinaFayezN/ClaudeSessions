@@ -40,7 +40,7 @@ Run several parallel Claude Code sessions in your project while keeping an insta
 
 - **One-Click New & Resume Sessions** — Click the **Claude Sessions** icon in the main toolbar (or `+ New` / `Resume` inside the header) to launch a fresh Claude Code terminal or resume any session by ID (`--resume`).
 - **Live Session Status Header** — Scannable 2-line session cards with clear status indicators and smooth horizontal scrolling:
-  - **Idle** — Ready at the prompt (result already read).
+  - **Idle** — Ready at the prompt (result already read). If background subagents or shell commands are still running while the main thread is idle, displays a pulsing teal halo, a **`N bg`** badge pill, and `Idle · N bg`.
   - **Running** — Claude is actively thinking or executing tools.
   - **Waiting for action** — Claude needs your permission or input (clears immediately the moment you approve or reply in the terminal).
   - **Result ready** — Claude finished while you were on another tab; automatically resets to **Idle** the first time you navigate to it.

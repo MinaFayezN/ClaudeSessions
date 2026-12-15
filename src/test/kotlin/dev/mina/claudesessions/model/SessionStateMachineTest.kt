@@ -292,4 +292,40 @@ class SessionStateMachineTest {
         assertEquals(false, HookPayloadParser.extractBooleanField("""{"tool_input":{"run_in_background": false}}""", "run_in_background"))
         assertNull(HookPayloadParser.extractBooleanField("""{"tool_name":"Bash"}""", "run_in_background"))
     }
+
+    @Test
+    fun tracksMonitorsCronsAndDeduplicatesMonitorChildShell() {
+        val sm = SessionStateMachine()
+
+        // Monitor starts and spawns 1 child shell PID -> must display "1 monitor", not "2 bg"
+        sm.onHookEvent(event(ClaudeHookEventType.USER_PROMPT_SUBMIT), isCurrentlyViewed = true)
+        sm.onHookEvent(event(ClaudeHookEventType.POST_TOOL_USE, detail = "Monitor"), isCurrentlyViewed = true)
+        sm.updateBackgroundProcessCount(1)
+        sm.onHookEvent(event(ClaudeHookEventType.STOP), isCurrentlyViewed = true)
+
+        val snapMonitor = sm.snapshot()
+        assertEquals(SessionStatus.IDLE, snapMonitor.status)
+        assertEquals(1, snapMonitor.backgroundMonitors)
+        assertEquals(0, snapMonitor.backgroundShells)
+        assertEquals(1, snapMonitor.backgroundWorkCount)
+        assertEquals("1 monitor", snapMonitor.backgroundCompactLabel)
+
+        // Adding a CronCreate -> mixed categories show "2 bg" with detailed tooltip
+        sm.onHookEvent(event(ClaudeHookEventType.POST_TOOL_USE, detail = "CronCreate"), isCurrentlyViewed = true)
+        sm.onHookEvent(event(ClaudeHookEventType.STOP), isCurrentlyViewed = true)
+        val snapMixed = sm.snapshot()
+        assertEquals(2, snapMixed.backgroundWorkCount)
+        assertEquals("2 bg", snapMixed.backgroundCompactLabel)
+        assertEquals("1 monitor, 1 cron running in background", snapMixed.backgroundTooltipDetail)
+
+        // Monitor's child process exits (1 -> 0) -> clears monitor, leaves "1 cron"
+        assertTrue(sm.updateBackgroundProcessCount(0))
+        assertEquals("1 cron", sm.snapshot().backgroundCompactLabel)
+
+        // CronDelete clears remaining cron -> back to plain Idle
+        sm.onHookEvent(event(ClaudeHookEventType.POST_TOOL_USE, detail = "CronDelete"), isCurrentlyViewed = true)
+        sm.onHookEvent(event(ClaudeHookEventType.STOP), isCurrentlyViewed = true)
+        assertFalse(sm.hasBackgroundWork)
+        assertNull(sm.snapshot().backgroundCompactLabel)
+    }
 }

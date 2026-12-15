@@ -1002,10 +1002,8 @@ class SessionHeaderBar(
                     showNativeCardContextMenu(session, this@SessionCard)
                 }
             }
-            val bgPill = if (snap.hasBackgroundWork) {
-                BackgroundWorkPill(snap.backgroundWorkCount)
-            } else {
-                null
+            val bgPill = snap.backgroundCompactLabel?.let { label ->
+                BackgroundWorkPill(label, snap.backgroundTooltipDetail ?: "$label running in background")
             }
             val titleRow = JPanel(BorderLayout(JBUI.scale(5), 0)).apply {
                 isOpaque = false
@@ -1190,7 +1188,8 @@ class SessionHeaderBar(
 
                 SessionStatus.IDLE -> {
                     val idleText = snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
-                    if (snap.hasBackgroundWork) "$idleText · ${snap.backgroundWorkCount} bg" else idleText
+                    val bgLabel = snap.backgroundCompactLabel
+                    if (bgLabel != null) "$idleText · $bgLabel" else idleText
                 }
 
                 SessionStatus.EXITED ->
@@ -1216,12 +1215,7 @@ class SessionHeaderBar(
                 PinMode.PERMANENT -> " · Pinned permanently"
                 null -> ""
             }
-            val bgSuffix = if (snap.hasBackgroundWork) {
-                val n = snap.backgroundWorkCount
-                " · $n background ${if (n == 1) "task" else "tasks"} running"
-            } else {
-                ""
-            }
+            val bgSuffix = snap.backgroundTooltipDetail?.let { " · $it" } ?: ""
             return "${session.displayTitle} (${snap.status.displayName}$detail)$bgSuffix$pinSuffix"
         }
 
@@ -1653,11 +1647,14 @@ class SessionHeaderBar(
     }
 
     /**
-     * Compact teal pill badge on session cards indicating active background shell/subagent work
-     * while the main Claude thread is Idle (or running).
+     * Compact teal pill badge on session cards indicating active background monitors, agents,
+     * crons, or shell commands while the main Claude thread is Idle (or running).
      */
-    internal class BackgroundWorkPill(count: Int) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(3), 0)) {
-        private val label = JBLabel("${count} bg").apply {
+    internal class BackgroundWorkPill(
+        text: String,
+        tooltip: String
+    ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(3), 0)) {
+        private val label = JBLabel(text).apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
             foreground = SessionStatusStyle.BACKGROUND_WORK_COLOR
         }
@@ -1665,7 +1662,7 @@ class SessionHeaderBar(
         init {
             isOpaque = false
             border = JBUI.Borders.empty(1, 5, 1, 5)
-            toolTipText = "$count background ${if (count == 1) "task" else "tasks"} running"
+            toolTipText = tooltip
             add(label)
         }
 
@@ -1822,7 +1819,8 @@ class SessionHeaderBar(
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Running..."
                 SessionStatus.IDLE -> {
                     val idleText = snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
-                    if (snap.hasBackgroundWork) "$idleText · ${snap.backgroundWorkCount} bg" else idleText
+                    val bgLabel = snap.backgroundCompactLabel
+                    if (bgLabel != null) "$idleText · $bgLabel" else idleText
                 }
                 SessionStatus.EXITED ->
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"

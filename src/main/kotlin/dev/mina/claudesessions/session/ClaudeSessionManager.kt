@@ -445,10 +445,15 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         }
 
         var changed = session.stateMachine.onHookEvent(event, viewed)
-        if (event.type == ClaudeHookEventType.STOP ||
-            (event.type == ClaudeHookEventType.POST_TOOL_USE && event.isBackground) ||
+        val shouldScanChildren = event.type == ClaudeHookEventType.STOP ||
+            (event.type == ClaudeHookEventType.POST_TOOL_USE && (
+                event.isBackground ||
+                    event.detail.equals("Monitor", ignoreCase = true) ||
+                    event.detail.equals("Bash", ignoreCase = true) ||
+                    event.detail.equals("TaskStop", ignoreCase = true)
+                )) ||
             (event.type == ClaudeHookEventType.NOTIFICATION && event.notificationType.equals("idle_prompt", ignoreCase = true))
-        ) {
+        if (shouldScanChildren) {
             if (session.scanBackgroundDescendants()) {
                 changed = true
             }

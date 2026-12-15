@@ -305,6 +305,24 @@ class ClaudeSessionsUiBehaviorTest : BasePlatformTestCase() {
             assertTrue("Dropdown should display 'Idle · 2 bg', got $dropdownTexts", dropdownTexts.any { it.contains("Idle · 2 bg") })
 
             renderOffscreen(headerBar)
+
+            // Also verify dedicated single-monitor label ("1 monitor") on tab card & dropdown
+            val s2 = ClaudeSession(project, "CI Monitor", id = "bg-mon-1", testComponentOverride = JPanel())
+            manager.registerTestSession(s2, select = false)
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("bg-mon-1", 1, ClaudeHookEventType.POST_TOOL_USE, detail = "Monitor")
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("bg-mon-1", 1, ClaudeHookEventType.STOP)
+            )
+            s2.stateMachine.markViewed()
+            headerBar.updateSessions(manager.sessions, manager.activeSessionId, manager.attentionSummary())
+            layoutRecursively(headerBar, 1100, headerBar.preferredSize.height)
+            val monHeaderTexts = collectLabelTexts(headerBar)
+            assertTrue("Header card should display '1 monitor' pill, got $monHeaderTexts", monHeaderTexts.contains("1 monitor"))
+            assertTrue("Header subtitle should display 'Idle · 1 monitor', got $monHeaderTexts", monHeaderTexts.any { it.contains("Idle · 1 monitor") })
+            assertTrue("Dropdown should display 'Idle · 1 monitor'", dropdownTextsFor(manager, s2).any { it.contains("Idle · 1 monitor") })
+            renderOffscreen(headerBar)
         } finally {
             Disposer.dispose(headerBar)
         }

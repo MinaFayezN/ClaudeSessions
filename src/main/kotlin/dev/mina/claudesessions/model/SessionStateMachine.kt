@@ -58,16 +58,34 @@ class SessionStateMachine(
     private var activeSubagentCount: Int = 0
 
     @Volatile
+    private var activeMonitorCount: Int = 0
+
+    @Volatile
+    private var activeCronCount: Int = 0
+
+    @Volatile
     private var activeBackgroundProcessCount: Int = 0
 
+    private fun computeBackgroundCountsLocked(): BackgroundCounts {
+        if (status == SessionStatus.EXITED) return BackgroundCounts.EMPTY
+        // Monitors often own a child shell PID; subtract active monitors so a monitor isn't double-counted as a shell too.
+        val shellCount = (activeBackgroundProcessCount - activeMonitorCount).coerceAtLeast(0)
+        return BackgroundCounts(
+            monitors = activeMonitorCount,
+            agents = activeSubagentCount,
+            crons = activeCronCount,
+            shells = shellCount
+        )
+    }
+
     val backgroundWorkCount: Int
-        get() = activeSubagentCount + activeBackgroundProcessCount
+        get() = synchronized(lock) { computeBackgroundCountsLocked().total }
 
     val hasBackgroundWork: Boolean
         get() = backgroundWorkCount > 0 && status != SessionStatus.EXITED
 
     fun snapshot(): Snapshot = synchronized(lock) {
-        val bgCount = if (status == SessionStatus.EXITED) 0 else (activeSubagentCount + activeBackgroundProcessCount)
+        val bg = computeBackgroundCountsLocked()
         Snapshot(
             status = status,
             statusDetail = statusDetail,
@@ -75,7 +93,11 @@ class SessionStateMachine(
             generation = generation,
             stateEnteredEpochMs = stateEnteredEpochMs,
             lastActivityEpochMs = lastActivityEpochMs,
-            backgroundWorkCount = bgCount
+            backgroundWorkCount = bg.total,
+            backgroundMonitors = bg.monitors,
+            backgroundAgents = bg.agents,
+            backgroundCrons = bg.crons,
+            backgroundShells = bg.shells
         )
     }
 
@@ -92,7 +114,7 @@ class SessionStateMachine(
 
         val previousStatus = status
         val previousDetail = statusDetail
-        val previousBgCount = activeSubagentCount + activeBackgroundProcessCount
+        val previousBg = computeBackgroundCountsLocked()
 
         when (event.type) {
             ClaudeHookEventType.USER_PROMPT_SUBMIT -> {
@@ -105,7 +127,26 @@ class SessionStateMachine(
             }
 
             ClaudeHookEventType.POST_TOOL_USE -> {
-                val detail = event.detail?.takeIf { it.isNotBlank() }?.let { "Finished $it..." } ?: "Processing result..."
+                val tool = event.detail?.trim()
+                when {
+                    tool.equals("Monitor", ignoreCase = true) -> {
+                        activeMonitorCount += 1
+                    }
+                    tool.equals("CronCreate", ignoreCase = true) || tool.equals("ScheduleWakeup", ignoreCase = true) -> {
+                        activeCronCount += 1
+                    }
+                    tool.equals("CronDelete", ignoreCase = true) -> {
+                        activeCronCount = (activeCronCount - 1).coerceAtLeast(0)
+                    }
+                    tool.equals("TaskStop", ignoreCase = true) -> {
+                        if (activeMonitorCount > 0) {
+                            activeMonitorCount -= 1
+                        } else if (activeSubagentCount > 0) {
+                            activeSubagentCount -= 1
+                        }
+                    }
+                }
+                val detail = tool?.takeIf { it.isNotBlank() }?.let { "Finished $it..." } ?: "Processing result..."
                 setStatusLocked(SessionStatus.RUNNING, detail)
             }
 
@@ -122,7 +163,10 @@ class SessionStateMachine(
             }
 
             ClaudeHookEventType.TASK_COMPLETED -> {
-                activeSubagentCount = (activeSubagentCount - 1).coerceAtLeast(0)
+                when {
+                    activeMonitorCount > 0 -> activeMonitorCount -= 1
+                    activeSubagentCount > 0 -> activeSubagentCount -= 1
+                }
             }
 
             ClaudeHookEventType.PERMISSION_REQUEST -> {
@@ -159,8 +203,7 @@ class SessionStateMachine(
             }
 
             ClaudeHookEventType.SESSION_END -> {
-                activeSubagentCount = 0
-                activeBackgroundProcessCount = 0
+                clearBackgroundCountersLocked()
                 setStatusLocked(SessionStatus.IDLE, null)
             }
 
@@ -170,21 +213,35 @@ class SessionStateMachine(
         }
 
         lastActivityEpochMs = clock()
-        val newBgCount = activeSubagentCount + activeBackgroundProcessCount
-        return status != previousStatus || statusDetail != previousDetail || newBgCount != previousBgCount
+        val newBg = computeBackgroundCountsLocked()
+        return status != previousStatus || statusDetail != previousDetail || newBg != previousBg
     }
 
     /**
      * Updates the number of active background shell processes detected under this session's PTY.
-     * Returns true if the background work count changed.
+     * When tracked OS processes drain from >0 back to 0, also clears finished shell-backed monitors.
+     * Returns true if the visible background work summary changed.
      */
     fun updateBackgroundProcessCount(count: Int): Boolean = synchronized(lock) {
         if (status == SessionStatus.EXITED) return false
         val clamped = count.coerceAtLeast(0)
-        if (activeBackgroundProcessCount == clamped) return false
+        val previousBg = computeBackgroundCountsLocked()
+        val hadProcesses = activeBackgroundProcessCount > 0
         activeBackgroundProcessCount = clamped
+        if (hadProcesses && clamped == 0 && activeMonitorCount > 0) {
+            activeMonitorCount = 0
+        }
+        val newBg = computeBackgroundCountsLocked()
+        if (newBg == previousBg) return false
         lastActivityEpochMs = clock()
         true
+    }
+
+    private fun clearBackgroundCountersLocked() {
+        activeSubagentCount = 0
+        activeMonitorCount = 0
+        activeCronCount = 0
+        activeBackgroundProcessCount = 0
     }
 
     /**
@@ -270,8 +327,7 @@ class SessionStateMachine(
         if (targetGen != generation) return false
         if (status == SessionStatus.EXITED) return false
         exitCode = code
-        activeSubagentCount = 0
-        activeBackgroundProcessCount = 0
+        clearBackgroundCountersLocked()
         val detail = if (code == 0) "Exited cleanly" else "Exited (code $code)"
         setStatusLocked(SessionStatus.EXITED, detail)
         lastActivityEpochMs = clock()
@@ -290,9 +346,21 @@ class SessionStateMachine(
         lastActivityEpochMs = now
         status = SessionStatus.IDLE
         statusDetail = null
-        activeSubagentCount = 0
-        activeBackgroundProcessCount = 0
+        clearBackgroundCountersLocked()
         generation
+    }
+
+    private data class BackgroundCounts(
+        val monitors: Int,
+        val agents: Int,
+        val crons: Int,
+        val shells: Int
+    ) {
+        val total: Int get() = monitors + agents + crons + shells
+
+        companion object {
+            val EMPTY = BackgroundCounts(0, 0, 0, 0)
+        }
     }
 
     data class Snapshot(
@@ -302,10 +370,48 @@ class SessionStateMachine(
         val generation: Int,
         val stateEnteredEpochMs: Long,
         val lastActivityEpochMs: Long,
-        val backgroundWorkCount: Int = 0
+        val backgroundWorkCount: Int = 0,
+        val backgroundMonitors: Int = 0,
+        val backgroundAgents: Int = 0,
+        val backgroundCrons: Int = 0,
+        val backgroundShells: Int = 0
     ) {
         val hasBackgroundWork: Boolean
             get() = backgroundWorkCount > 0 && status != SessionStatus.EXITED
+
+        /**
+         * Compact human-readable badge text:
+         * `1 monitor`, `2 monitors`, `1 agent`, `1 cron`, `1 shell`, or `N bg` when mixed.
+         */
+        val backgroundCompactLabel: String?
+            get() {
+                if (!hasBackgroundWork) return null
+                val activeKinds = listOf(backgroundMonitors, backgroundAgents, backgroundCrons, backgroundShells).count { it > 0 }
+                if (activeKinds > 1) return "$backgroundWorkCount bg"
+                return when {
+                    backgroundMonitors > 0 -> "$backgroundMonitors ${if (backgroundMonitors == 1) "monitor" else "monitors"}"
+                    backgroundAgents > 0 -> "$backgroundAgents ${if (backgroundAgents == 1) "agent" else "agents"}"
+                    backgroundCrons > 0 -> "$backgroundCrons ${if (backgroundCrons == 1) "cron" else "crons"}"
+                    backgroundShells > 0 -> "$backgroundShells ${if (backgroundShells == 1) "shell" else "shells"}"
+                    else -> "$backgroundWorkCount bg"
+                }
+            }
+
+        /**
+         * Detailed breakdown for tooltips (e.g. `"1 monitor, 1 shell running in background"`).
+         */
+        val backgroundTooltipDetail: String?
+            get() {
+                if (!hasBackgroundWork) return null
+                val parts = buildList {
+                    if (backgroundMonitors > 0) add("$backgroundMonitors ${if (backgroundMonitors == 1) "monitor" else "monitors"}")
+                    if (backgroundAgents > 0) add("$backgroundAgents ${if (backgroundAgents == 1) "agent" else "agents"}")
+                    if (backgroundCrons > 0) add("$backgroundCrons ${if (backgroundCrons == 1) "cron" else "crons"}")
+                    if (backgroundShells > 0) add("$backgroundShells ${if (backgroundShells == 1) "shell" else "shells"}")
+                }
+                val summary = parts.joinToString(", ").ifEmpty { "$backgroundWorkCount background ${if (backgroundWorkCount == 1) "task" else "tasks"}" }
+                return "$summary running in background"
+            }
     }
 
     companion object {

@@ -17,14 +17,12 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.actionSystem.ToggleAction
+import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.ui.popup.PopupStep
-import com.intellij.openapi.ui.popup.util.BaseListPopupStep
-import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
@@ -39,6 +37,7 @@ import dev.mina.claudesessions.settings.PinMode
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
@@ -58,7 +57,9 @@ import javax.swing.BoxLayout
 import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.ListCellRenderer
 import javax.swing.ScrollPaneConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -212,7 +213,7 @@ class SessionHeaderBar(
         }
 
         override fun paintComponent(g: Graphics) {
-            g.color = JBColor.border()
+            g.color = SessionStatusStyle.DIVIDER_COLOR
             g.fillRect(0, 0, width, height)
         }
     }
@@ -273,7 +274,7 @@ class SessionHeaderBar(
     init {
         isOpaque = true
         background = SessionStatusStyle.HEADER_SURFACE_BG
-        border = BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border())
+        border = BorderFactory.createMatteBorder(0, 0, 1, 0, SessionStatusStyle.DIVIDER_COLOR)
         applyDensityHeight(ClaudeSessionsSettings.getInstance(project).headerDensity)
 
         add(scrollArea, BorderLayout.CENTER)
@@ -292,6 +293,18 @@ class SessionHeaderBar(
     fun searchAnchorComponent(): JComponent = searchSessionButton
 
     fun recentAnchorComponent(): JComponent = recentSessionsButton
+
+    fun syncTheme() {
+        background = SessionStatusStyle.HEADER_SURFACE_BG
+        border = BorderFactory.createMatteBorder(0, 0, 1, 0, SessionStatusStyle.DIVIDER_COLOR)
+        switcherButton.syncTheme()
+        newSessionButton.syncTheme()
+        recentSessionsButton.syncTheme()
+        searchSessionButton.syncTheme()
+        resumeSessionButton.syncTheme()
+        dashboardToggle.syncTheme()
+        rebuildFromCache()
+    }
 
     fun updateSessions(
         sessions: List<ClaudeSession>,
@@ -360,7 +373,7 @@ class SessionHeaderBar(
         updateSummaryChips(currentSummary)
         dashboardToggle.setChecked(settings.showDashboard)
 
-        if (currentSessions.size >= 2) {
+        if (currentSessions.isNotEmpty()) {
             switcherButton.updateText("${currentSessions.size}")
             switcherButton.isVisible = true
         } else {
@@ -449,29 +462,25 @@ class SessionHeaderBar(
         val snapshot = currentSessions
         if (snapshot.isEmpty()) return
 
-        val step = object : BaseListPopupStep<ClaudeSession>("Claude Sessions (${snapshot.size})", snapshot) {
-            override fun getTextFor(value: ClaudeSession): String {
-                val snap = value.stateMachine.snapshot()
-                val detail = snap.statusDetail?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
-                val activeMarker = if (value.id == currentActiveId) " [active]" else ""
-                return "${value.displayTitle} — ${snap.status.displayName}$detail$activeMarker"
-            }
-
-            override fun getIconFor(value: ClaudeSession): Icon {
-                val snap = value.stateMachine.snapshot()
-                return StatusDotIcon(snap.status, snap.exitCode, sizePx = 14)
-            }
-
-            override fun onChosen(selectedValue: ClaudeSession, finalChoice: Boolean): PopupStep<*>? {
-                if (finalChoice) {
-                    onSelectSession(selectedValue.id)
-                }
-                return FINAL_CHOICE
-            }
-        }
+        val manager = ClaudeSessionManager.getInstance(project)
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val now = System.currentTimeMillis()
+        val renderer = SessionDropdownCellRenderer(
+            activeSessionId = currentActiveId,
+            pinModeProvider = { session -> manager.pinModeFor(session) },
+            showElapsed = settings.showElapsedTime,
+            nowEpochMs = now
+        )
 
         JBPopupFactory.getInstance()
-            .createListPopup(step)
+            .createPopupChooserBuilder(snapshot)
+            .setTitle("Claude Sessions (${snapshot.size})")
+            .setRenderer(renderer)
+            .setItemChosenCallback { chosen ->
+                onSelectSession(chosen.id)
+            }
+            .setMinSize(Dimension(JBUI.scale(340), JBUI.scale(90)))
+            .createPopup()
             .showUnderneathOf(switcherButton)
     }
 
@@ -483,21 +492,21 @@ class SessionHeaderBar(
         val group = DefaultActionGroup()
 
         group.add(Separator.create("View"))
-        group.add(simpleToggle("Show Top Dashboard", settings.showDashboard) {
+        group.add(simpleToggle("Show Top Dashboard", { settings.showDashboard }) {
             onToggleDashboard()
         })
-        group.add(simpleToggle("Show Status Subtitle", settings.showStatusSubtitle) { selected ->
+        group.add(simpleToggle("Show Status Subtitle", { settings.showStatusSubtitle }) { selected ->
             settings.showStatusSubtitle = selected
             ClaudeSessionManager.getInstance(project).notifySettingsChanged()
         })
-        group.add(simpleToggle("Show Elapsed Time", settings.showElapsedTime) { selected ->
+        group.add(simpleToggle("Show Elapsed Time", { settings.showElapsedTime }) { selected ->
             settings.showElapsedTime = selected
             ClaudeSessionManager.getInstance(project).notifySettingsChanged()
         })
 
         val densityGroup = DefaultActionGroup("Header Density", true)
         for (density in HeaderDensity.entries) {
-            densityGroup.add(simpleToggle(density.displayName, settings.headerDensity == density) {
+            densityGroup.add(simpleToggle(density.displayName, { settings.headerDensity == density }) {
                 settings.headerDensity = density
                 ClaudeSessionManager.getInstance(project).notifySettingsChanged()
             })
@@ -506,7 +515,7 @@ class SessionHeaderBar(
 
         val filterGroup = DefaultActionGroup("Filter Tabs", true)
         for (filter in SessionFilter.entries) {
-            filterGroup.add(simpleToggle(filter.label, activeFilter == filter) {
+            filterGroup.add(simpleToggle(filter.label, { activeFilter == filter }) {
                 activeFilter = filter
                 rebuildFromCache()
             })
@@ -567,7 +576,7 @@ class SessionHeaderBar(
     }
 
     private fun showNativeCardContextMenu(session: ClaudeSession, invoker: JComponent) {
-        val currentPin = ClaudeSessionManager.getInstance(project).pinModeFor(session)
+        val manager = ClaudeSessionManager.getInstance(project)
         val group = DefaultActionGroup()
         group.add(simpleAction("Rename Session...", AllIcons.Actions.Edit) {
             promptRename(session)
@@ -576,17 +585,28 @@ class SessionHeaderBar(
             onRestartSession(session.id)
         })
         group.add(Separator.create("Auto-Open on Next Launch"))
-        group.add(simpleToggle("Pin for Next Launch (Once)", currentPin == PinMode.ONCE) { selected ->
+        group.add(simpleToggle(
+            text = "Pin for Next Launch (1× Once)",
+            isSelectedProvider = { manager.pinModeFor(session) == PinMode.ONCE }
+        ) { selected ->
             if (selected) onPinSession(session.id, PinMode.ONCE) else onUnpinSession(session.id)
         })
-        group.add(simpleToggle("Pin Permanently", currentPin == PinMode.PERMANENT) { selected ->
+        group.add(simpleToggle(
+            text = "Pin Forever (∞ Always)",
+            isSelectedProvider = { manager.pinModeFor(session) == PinMode.PERMANENT }
+        ) { selected ->
             if (selected) onPinSession(session.id, PinMode.PERMANENT) else onUnpinSession(session.id)
         })
-        if (currentPin != null) {
-            group.add(simpleAction("Unpin Session", AllIcons.General.Remove) {
+        group.add(object : DumbAwareAction("Unpin Session", null, AllIcons.General.Remove) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = manager.pinModeFor(session) != null
+            }
+
+            override fun actionPerformed(e: AnActionEvent) {
                 onUnpinSession(session.id)
-            })
-        }
+            }
+        })
         group.addSeparator()
         group.add(simpleAction("New Session", AllIcons.General.Add) {
             onNewSession()
@@ -636,11 +656,18 @@ class SessionHeaderBar(
         }
     }
 
-    private fun simpleToggle(text: String, initialState: Boolean, onToggle: (Boolean) -> Unit): ToggleAction {
+    private fun simpleToggle(
+        text: String,
+        isSelectedProvider: () -> Boolean,
+        onToggle: (Boolean) -> Unit
+    ): ToggleAction {
         return object : ToggleAction(text) {
             override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-            override fun isSelected(e: AnActionEvent): Boolean = initialState
-            override fun setSelected(e: AnActionEvent, state: Boolean) = onToggle(state)
+            override fun isSelected(e: AnActionEvent): Boolean = isSelectedProvider()
+            override fun setSelected(e: AnActionEvent, state: Boolean) {
+                onToggle(state)
+                Toggleable.setSelected(e.presentation, isSelectedProvider())
+            }
         }
     }
 
@@ -707,10 +734,12 @@ class SessionHeaderBar(
             val padRight = 8
             border = JBUI.Borders.empty(padTop, padLeft, padBottom, padRight)
 
+            val pinMode = ClaudeSessionManager.getInstance(project).pinModeFor(session)
             val cardHeight = JBUI.scale(density.headerHeightPx - 12)
-            val minWidth = JBUI.scale(if (showSubtitle) 164 else 116)
-            val maxWidth = JBUI.scale(if (density == HeaderDensity.SPACIOUS) 256 else 228)
-            preferredSize = Dimension(JBUI.scale(if (showSubtitle) 186 else 132), cardHeight)
+            val pinExtraWidth = if (pinMode != null) 34 else 0
+            val minWidth = JBUI.scale((if (showSubtitle) 164 else 116) + pinExtraWidth)
+            val maxWidth = JBUI.scale((if (density == HeaderDensity.SPACIOUS) 268 else 242) + pinExtraWidth)
+            preferredSize = Dimension(JBUI.scale((if (showSubtitle) 188 else 134) + pinExtraWidth), cardHeight)
             minimumSize = Dimension(minWidth, cardHeight)
             maximumSize = Dimension(maxWidth, cardHeight)
 
@@ -744,18 +773,22 @@ class SessionHeaderBar(
                     baseFont
                 }
                 foreground = if (snap.status == SessionStatus.EXITED) {
-                    UIUtil.getContextHelpForeground()
+                    SessionStatusStyle.TEXT_SECONDARY
                 } else {
-                    UIUtil.getLabelForeground()
+                    SessionStatusStyle.TEXT_PRIMARY
                 }
             }
 
-            val pinMode = ClaudeSessionManager.getInstance(project).pinModeFor(session)
-            val titleRow = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            val pinPill = pinMode?.let { mode ->
+                PinStatusPill(mode) {
+                    showNativeCardContextMenu(session, this@SessionCard)
+                }
+            }
+            val titleRow = JPanel(BorderLayout(JBUI.scale(5), 0)).apply {
                 isOpaque = false
-                add(titleLabel)
-                if (pinMode != null) {
-                    add(PinBadgeIcon(pinMode))
+                add(titleLabel, BorderLayout.CENTER)
+                if (pinPill != null) {
+                    add(pinPill, BorderLayout.EAST)
                 }
             }
 
@@ -781,9 +814,9 @@ class SessionHeaderBar(
                             SessionStatus.EXITED -> if (snap.exitCode != null && snap.exitCode != 0) {
                                 SessionStatusStyle.EXITED_ERROR_COLOR
                             } else {
-                                UIUtil.getContextHelpForeground()
+                                SessionStatusStyle.TEXT_SECONDARY
                             }
-                            SessionStatus.IDLE -> UIUtil.getContextHelpForeground()
+                            SessionStatus.IDLE -> SessionStatusStyle.TEXT_SECONDARY
                         }
                     }
                     subtitleLabel = sub
@@ -972,8 +1005,8 @@ class SessionHeaderBar(
                 val borderColor = when {
                     snap.status == SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_BORDER_COLOR
                     snap.status == SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_BORDER_COLOR
-                    isActive -> JBColor.border()
-                    else -> JBColor.border().let { Color(it.red, it.green, it.blue, 95) }
+                    isActive -> SessionStatusStyle.CARD_ACTIVE_BORDER
+                    else -> SessionStatusStyle.CARD_BORDER
                 }
                 g2.color = borderColor
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
@@ -1084,7 +1117,7 @@ class SessionHeaderBar(
                     g2.fillRoundRect(0, 0, width, height, arc, arc)
                 }
 
-                g2.color = if (hovered) UIUtil.getLabelForeground() else UIUtil.getContextHelpForeground()
+                g2.color = if (hovered) SessionStatusStyle.TEXT_PRIMARY else SessionStatusStyle.TEXT_SECONDARY
                 g2.stroke = BasicStroke(1.75f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
 
                 val cx = width / 2
@@ -1124,7 +1157,7 @@ class SessionHeaderBar(
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).let {
                 if (isPrimary) it.deriveFont(Font.BOLD) else it
             }
-            foreground = if (isPrimary) Color.WHITE else UIUtil.getLabelForeground()
+            foreground = if (isPrimary) Color.WHITE else SessionStatusStyle.TEXT_PRIMARY
         }
 
         init {
@@ -1158,6 +1191,11 @@ class SessionHeaderBar(
         fun updateText(newText: String) {
             label.text = newText
             revalidate()
+            repaint()
+        }
+
+        fun syncTheme() {
+            label.foreground = if (isPrimary) Color.WHITE else SessionStatusStyle.TEXT_PRIMARY
             repaint()
         }
 
@@ -1284,7 +1322,7 @@ class SessionHeaderBar(
 
         private val textLabel = JBLabel(labelText).apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
-            foreground = UIUtil.getLabelForeground()
+            foreground = SessionStatusStyle.TEXT_PRIMARY
         }
 
         private val track = object : JComponent() {
@@ -1359,20 +1397,79 @@ class SessionHeaderBar(
                 repaint()
             }
         }
+
+        fun syncTheme() {
+            textLabel.foreground = SessionStatusStyle.TEXT_PRIMARY
+            repaint()
+        }
     }
 
     /**
-     * Compact 14x14 vector pin badge indicating a One-Time (amber) or Permanent (blue) pin.
+     * Crisp, theme-aware pill badge on session cards and dropdown rows showing One-Time (`1×`, amber)
+     * vs Permanent (`∞`, blue) pin status at a glance.
      */
-    private class PinBadgeIcon(private val mode: PinMode) : JComponent() {
+    internal class PinStatusPill(
+        private val mode: PinMode,
+        private val onClick: (() -> Unit)? = null
+    ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(3), 0)) {
+
+        private val pinGlyph = object : JComponent() {
+            init {
+                val w = JBUI.scale(9)
+                val h = JBUI.scale(11)
+                preferredSize = Dimension(w, h)
+                minimumSize = Dimension(w, h)
+                maximumSize = Dimension(w, h)
+            }
+
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+                    g2.color = SessionStatusStyle.pinColorFor(mode)
+                    val cx = width / 2
+                    val headR = JBUI.scale(2)
+                    val topY = JBUI.scale(1)
+                    if (mode == PinMode.PERMANENT) {
+                        g2.fillOval(cx - headR, topY, headR * 2, headR * 2)
+                    } else {
+                        g2.stroke = BasicStroke(1.3f)
+                        g2.drawOval(cx - headR, topY, headR * 2, headR * 2)
+                    }
+                    g2.stroke = BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                    g2.drawLine(cx, topY + headR * 2, cx, height - JBUI.scale(1))
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }
+
+        private val label = JBLabel(SessionStatusStyle.pinShortLabel(mode)).apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
+            foreground = SessionStatusStyle.pinColorFor(mode)
+        }
+
         init {
-            val sz = JBUI.scale(14)
-            preferredSize = Dimension(sz, sz)
-            minimumSize = Dimension(sz, sz)
-            maximumSize = Dimension(sz, sz)
-            toolTipText = when (mode) {
-                PinMode.ONCE -> "Pinned for next launch (one-time)"
-                PinMode.PERMANENT -> "Pinned permanently (auto-opens on launch)"
+            isOpaque = false
+            border = JBUI.Borders.empty(1, 5, 1, 5)
+            toolTipText = SessionStatusStyle.pinDescription(mode)
+            add(pinGlyph)
+            add(label)
+
+            if (onClick != null) {
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                val clickHandler = object : MouseAdapter() {
+                    override fun mousePressed(e: MouseEvent) {
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            e.consume()
+                            onClick.invoke()
+                        }
+                    }
+                }
+                addMouseListener(clickHandler)
+                pinGlyph.addMouseListener(clickHandler)
+                label.addMouseListener(clickHandler)
             }
         }
 
@@ -1380,26 +1477,138 @@ class SessionHeaderBar(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
-                val color = when (mode) {
-                    PinMode.ONCE -> SessionStatusStyle.PIN_ONCE_COLOR
-                    PinMode.PERMANENT -> SessionStatusStyle.PIN_PERMANENT_COLOR
-                }
-                g2.color = color
-                val cx = width / 2
-                val headR = JBUI.scale(3)
-                val topY = JBUI.scale(2)
-                if (mode == PinMode.PERMANENT) {
-                    g2.fillOval(cx - headR, topY, headR * 2, headR * 2)
-                } else {
-                    g2.stroke = BasicStroke(1.5f)
-                    g2.drawOval(cx - headR, topY, headR * 2, headR * 2)
-                }
-                g2.stroke = BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-                g2.drawLine(cx, topY + headR * 2, cx, height - JBUI.scale(2))
+                val arc = JBUI.scale(8)
+                g2.color = SessionStatusStyle.pinBackgroundFor(mode)
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                g2.color = SessionStatusStyle.pinBorderFor(mode)
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()
             }
+            super.paintComponent(g)
+        }
+    }
+
+    /**
+     * Rich Light/Dark-aware renderer for the all-sessions count dropdown showing live status dot,
+     * session title, active badge, semantic status subtitle, and pin pill (`1×` / `∞`).
+     */
+    internal class SessionDropdownCellRenderer(
+        private val activeSessionId: String?,
+        private val pinModeProvider: (ClaudeSession) -> PinMode?,
+        private val showElapsed: Boolean,
+        private val nowEpochMs: Long
+    ) : ListCellRenderer<ClaudeSession> {
+
+        override fun getListCellRendererComponent(
+            list: JList<out ClaudeSession>,
+            value: ClaudeSession?,
+            index: Int,
+            isSelected: Boolean,
+            cellHasFocus: Boolean
+        ): Component {
+            val row = JPanel(BorderLayout(JBUI.scale(10), 0)).apply {
+                isOpaque = true
+                border = JBUI.Borders.empty(7, 10, 7, 10)
+                background = if (isSelected) {
+                    UIUtil.getListSelectionBackground(true)
+                } else {
+                    SessionStatusStyle.SURFACE_PANEL_BG
+                }
+            }
+            if (value == null) return row
+
+            val snap = value.stateMachine.snapshot()
+            val isActive = value.id == activeSessionId
+            val pinMode = pinModeProvider(value)
+
+            val dotLabel = JBLabel(StatusDotIcon(snap.status, snap.exitCode, sizePx = 14)).apply {
+                verticalAlignment = JBLabel.CENTER
+            }
+
+            val primaryFg = if (isSelected) UIUtil.getListSelectionForeground(true) else SessionStatusStyle.TEXT_PRIMARY
+            val secondaryFg = if (isSelected) {
+                UIUtil.getListSelectionForeground(true)
+            } else {
+                SessionStatusStyle.TEXT_SECONDARY
+            }
+
+            val titleLabel = JBLabel(value.displayTitle).apply {
+                val baseFont = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL)
+                font = if (isActive || snap.status.needsAttention) baseFont.deriveFont(Font.BOLD) else baseFont
+                foreground = primaryFg
+            }
+
+            val titleLine = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+                isOpaque = false
+                add(titleLabel)
+                if (isActive) {
+                    add(JBLabel("Active").apply {
+                        font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
+                        foreground = if (isSelected) primaryFg else SessionStatusStyle.ACTIVE_TAG_FG
+                        border = JBUI.Borders.empty(1, 5, 1, 5)
+                        isOpaque = !isSelected
+                        if (!isSelected) {
+                            background = SessionStatusStyle.ACTIVE_TAG_BG
+                        }
+                    })
+                }
+            }
+
+            val statusBase = when (snap.status) {
+                SessionStatus.WAITING_FOR_ACTION ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() }?.let { "Waiting · $it" } ?: "Waiting for action"
+                SessionStatus.UNREAD_RESULT ->
+                    "Result ready"
+                SessionStatus.RUNNING ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Running..."
+                SessionStatus.IDLE ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+                SessionStatus.EXITED ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"
+            }
+            val elapsedPart = if (showElapsed && snap.status != SessionStatus.EXITED) {
+                " · ${SessionStatusStyle.formatElapsed(snap.stateEnteredEpochMs, nowEpochMs)}"
+            } else {
+                ""
+            }
+            val statusLabel = JBLabel("$statusBase$elapsedPart").apply {
+                font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                foreground = if (isSelected) {
+                    primaryFg
+                } else when (snap.status) {
+                    SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
+                    SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_COLOR
+                    SessionStatus.RUNNING -> SessionStatusStyle.RUNNING_COLOR
+                    SessionStatus.EXITED -> if (snap.exitCode != null && snap.exitCode != 0) {
+                        SessionStatusStyle.EXITED_ERROR_COLOR
+                    } else {
+                        secondaryFg
+                    }
+                    SessionStatus.IDLE -> secondaryFg
+                }
+            }
+
+            val centerStack = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                isOpaque = false
+                titleLine.alignmentX = Component.LEFT_ALIGNMENT
+                statusLabel.alignmentX = Component.LEFT_ALIGNMENT
+                add(titleLine)
+                add(Box.createVerticalStrut(JBUI.scale(2)))
+                add(statusLabel)
+            }
+
+            row.add(dotLabel, BorderLayout.WEST)
+            row.add(centerStack, BorderLayout.CENTER)
+            if (pinMode != null) {
+                val rightWrapper = JPanel(GridBagLayout()).apply {
+                    isOpaque = false
+                    add(PinStatusPill(pinMode))
+                }
+                row.add(rightWrapper, BorderLayout.EAST)
+            }
+            return row
         }
     }
 }

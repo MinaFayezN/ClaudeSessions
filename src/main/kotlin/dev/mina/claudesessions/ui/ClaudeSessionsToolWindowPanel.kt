@@ -20,7 +20,6 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.terminal.JBTerminalWidget
-import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -144,19 +143,33 @@ class ClaudeSessionsPanel(
             this
         )
 
-        // Live Light/Dark IDE theme sync
+        // Live Light/Dark IDE theme sync across header, dashboard, cards, empty state, and terminals
         ApplicationManager.getApplication()?.messageBus?.connect(this)?.subscribe(
             LafManagerListener.TOPIC,
             LafManagerListener {
-                if (!isDisposed) {
-                    refreshUi()
-                    topChrome.repaint()
-                    bodyContainer.repaint()
+                SwingUtilities.invokeLater {
+                    if (!isDisposed) {
+                        syncTheme()
+                    }
                 }
             }
         )
 
         refreshUi()
+    }
+
+    fun syncTheme() {
+        if (isDisposed) return
+        background = SessionStatusStyle.SURFACE_PANEL_BG
+        bodyContainer.background = SessionStatusStyle.SURFACE_PANEL_BG
+        emptyStatePanel.background = SessionStatusStyle.SURFACE_PANEL_BG
+        exitedBanner.syncTheme()
+        dashboardPanel.syncTheme()
+        headerBar.syncTheme()
+        sessionManager.sessions.forEach { it.applyLiveTerminalSettings() }
+        refreshUi()
+        revalidate()
+        repaint()
     }
 
     fun startNewSession(resumeTargetId: String? = null) {
@@ -427,7 +440,7 @@ class ClaudeSessionsPanel(
     private fun createEmptyStatePanel(): JComponent {
         val wrapper = JPanel(BorderLayout()).apply {
             isOpaque = true
-            background = UIUtil.getPanelBackground()
+            background = SessionStatusStyle.SURFACE_PANEL_BG
         }
         val center = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -437,10 +450,11 @@ class ClaudeSessionsPanel(
 
         val title = JBLabel("No active Claude sessions").apply {
             font = UIUtil.getLabelFont().deriveFont(Font.BOLD, JBUI.scaleFontSize(14f).toFloat())
+            foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
         val subtitle = JBLabel("Start a dedicated Claude Code terminal session for this project.").apply {
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
         val buttons = JPanel(FlowLayout(FlowLayout.CENTER, 8, 0)).apply {
@@ -475,7 +489,7 @@ class ClaudeSessionsPanel(
     private fun createCliNotFoundPanel(searchedLocations: List<String>): JComponent {
         val wrapper = JPanel(BorderLayout()).apply {
             isOpaque = true
-            background = UIUtil.getPanelBackground()
+            background = SessionStatusStyle.SURFACE_PANEL_BG
         }
         val center = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -485,12 +499,13 @@ class ClaudeSessionsPanel(
 
         val title = JBLabel("Claude CLI not found").apply {
             font = UIUtil.getLabelFont().deriveFont(Font.BOLD, JBUI.scaleFontSize(14f).toFloat())
+            foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
         val subtitle = JBLabel(
             "Install Claude Code CLI or set the executable path in Settings → Tools → Claude Sessions."
         ).apply {
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
 
@@ -516,7 +531,7 @@ class ClaudeSessionsPanel(
             center.add(Box.createVerticalStrut(JBUI.scale(6)))
             val hint = JBLabel("Checked ${searchedLocations.size} locations (e.g. ${searchedLocations.first()})").apply {
                 font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
-                foreground = UIUtil.getContextHelpForeground()
+                foreground = SessionStatusStyle.TEXT_SECONDARY
                 alignmentX = Component.CENTER_ALIGNMENT
             }
             center.add(hint)
@@ -532,7 +547,7 @@ class ClaudeSessionsPanel(
     private fun createStartErrorPanel(reason: String): JComponent {
         val wrapper = JPanel(BorderLayout()).apply {
             isOpaque = true
-            background = UIUtil.getPanelBackground()
+            background = SessionStatusStyle.SURFACE_PANEL_BG
         }
         val center = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -542,10 +557,11 @@ class ClaudeSessionsPanel(
 
         val title = JBLabel("Unable to start Claude session").apply {
             font = UIUtil.getLabelFont().deriveFont(Font.BOLD, JBUI.scaleFontSize(14f).toFloat())
+            foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
         val detail = JBLabel(reason).apply {
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
         val retry = JButton("Try Again", AllIcons.Actions.Refresh).apply {
@@ -582,8 +598,9 @@ class ClaudeSessionsPanel(
 
         init {
             isOpaque = true
-            background = UIUtil.getPanelBackground()
-            border = BorderFactory.createMatteBorder(1, 0, 0, 0, JBColor.border())
+            background = SessionStatusStyle.HEADER_SURFACE_BG
+            border = BorderFactory.createMatteBorder(1, 0, 0, 0, SessionStatusStyle.DIVIDER_COLOR)
+            messageLabel.foreground = SessionStatusStyle.TEXT_PRIMARY
 
             val actions = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 4)).apply {
                 isOpaque = false
@@ -601,6 +618,13 @@ class ClaudeSessionsPanel(
 
         fun setMessage(text: String) {
             messageLabel.text = text
+        }
+
+        fun syncTheme() {
+            background = SessionStatusStyle.HEADER_SURFACE_BG
+            border = BorderFactory.createMatteBorder(1, 0, 0, 0, SessionStatusStyle.DIVIDER_COLOR)
+            messageLabel.foreground = SessionStatusStyle.TEXT_PRIMARY
+            repaint()
         }
     }
 

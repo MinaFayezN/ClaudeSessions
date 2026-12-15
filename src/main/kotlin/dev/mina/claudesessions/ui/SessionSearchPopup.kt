@@ -18,7 +18,6 @@ import com.intellij.openapi.ui.popup.JBPopupListener
 import com.intellij.openapi.ui.popup.LightweightWindowEvent
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.intellij.ui.JBColor
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -117,7 +116,7 @@ object SessionSearchPopup {
 
         private val statusLabel = JBLabel("Searching...").apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
         }
 
         private val resultsContainer = JPanel().apply {
@@ -132,7 +131,7 @@ object SessionSearchPopup {
             ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         ).apply {
             border = JBUI.Borders.empty()
-            viewport.background = UIUtil.getPanelBackground()
+            viewport.background = SessionStatusStyle.SURFACE_PANEL_BG
             verticalScrollBar.unitIncrement = 20
         }
 
@@ -146,7 +145,7 @@ object SessionSearchPopup {
 
         init {
             preferredSize = Dimension(JBUI.scale(680), JBUI.scale(440))
-            background = UIUtil.getPanelBackground()
+            background = SessionStatusStyle.SURFACE_PANEL_BG
 
             scopeCombo.setRenderer { _, value, _, isSelected, _ ->
                 JBLabel(value?.displayName ?: "").apply {
@@ -169,7 +168,7 @@ object SessionSearchPopup {
                 isOpaque = true
                 background = SessionStatusStyle.HEADER_SURFACE_BG
                 border = BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, SessionStatusStyle.DIVIDER_COLOR),
                     JBUI.Borders.empty(10, 12, 10, 12)
                 )
 
@@ -347,12 +346,12 @@ object SessionSearchPopup {
 
             val titleLabel = JBLabel(hit.title).apply {
                 font = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL).deriveFont(Font.BOLD)
-                foreground = UIUtil.getLabelForeground()
+                foreground = SessionStatusStyle.TEXT_PRIMARY
             }
 
             val dateLabel = JBLabel(hit.formattedDate()).apply {
                 font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
-                foreground = UIUtil.getContextHelpForeground()
+                foreground = SessionStatusStyle.TEXT_SECONDARY
             }
 
             val topRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
@@ -446,7 +445,7 @@ object SessionSearchPopup {
                 val arc = JBUI.scale(8)
                 g2.color = if (hovered) SessionStatusStyle.PILL_HOVER_BG else SessionStatusStyle.PILL_IDLE_BG
                 g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-                g2.color = if (hovered) SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR else JBColor.border()
+                g2.color = if (hovered) SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR else SessionStatusStyle.CARD_BORDER
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()

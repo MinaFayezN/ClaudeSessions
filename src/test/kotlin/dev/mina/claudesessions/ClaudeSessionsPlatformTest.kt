@@ -26,15 +26,19 @@ import dev.mina.claudesessions.settings.TerminalCursorOption
 import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
 import dev.mina.claudesessions.ui.ClaudeDashboardPanel
 import dev.mina.claudesessions.ui.ClaudeSessionsPanel
+import dev.mina.claudesessions.ui.SessionHeaderBar
+import dev.mina.claudesessions.ui.SessionStatusStyle
 import dev.mina.claudesessions.usage.ClaudeUsageScanner
 import io.mockk.every
 import io.mockk.mockk
+import java.awt.Container
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.time.YearMonth
 import javax.swing.JLabel
+import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -416,6 +420,72 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
             assertTrue(dashboard.componentCount > 0)
         } finally {
             Disposer.dispose(dashboard)
+        }
+    }
+
+    fun testDropdownRendererReflectsAllStatusesAndPinModesAndThemeSync() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        try {
+            val sWaiting = ClaudeSession(project, "Auth Fix", id = "dd-1", testComponentOverride = JPanel())
+            val sUnread = ClaudeSession(project, "Docs Update", id = "dd-2", testComponentOverride = JPanel())
+            val sIdle = ClaudeSession(project, "Scratch", id = "dd-3", testComponentOverride = JPanel())
+
+            manager.registerTestSession(sWaiting, select = true)
+            manager.registerTestSession(sUnread, select = false)
+            manager.registerTestSession(sIdle, select = false)
+
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("dd-1", 1, ClaudeHookEventType.PERMISSION_REQUEST, detail = "Bash")
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("dd-2", 1, ClaudeHookEventType.USER_PROMPT_SUBMIT)
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("dd-2", 1, ClaudeHookEventType.STOP)
+            )
+
+            // Pin Once on sWaiting, Pin Forever on sUnread, none on sIdle
+            manager.pinSession("dd-1", PinMode.ONCE)
+            manager.pinSession("dd-2", PinMode.PERMANENT)
+
+            val list = JList(arrayOf(sWaiting, sUnread, sIdle))
+            val renderer = SessionHeaderBar.SessionDropdownCellRenderer(
+                activeSessionId = "dd-1",
+                pinModeProvider = { session -> manager.pinModeFor(session) },
+                showElapsed = true,
+                nowEpochMs = System.currentTimeMillis()
+            )
+
+            fun collectLabels(comp: java.awt.Component): List<String> {
+                val out = mutableListOf<String>()
+                if (comp is JLabel && !comp.text.isNullOrBlank()) out.add(comp.text)
+                if (comp is Container) {
+                    for (child in comp.components) out.addAll(collectLabels(child))
+                }
+                return out
+            }
+
+            val waitingTexts = collectLabels(renderer.getListCellRendererComponent(list, sWaiting, 0, false, false))
+            assertTrue(waitingTexts.any { it.contains("Auth Fix") })
+            assertTrue(waitingTexts.any { it == "Active" })
+            assertTrue(waitingTexts.any { it.contains("Waiting") && it.contains("Bash") })
+            assertTrue(waitingTexts.any { it == SessionStatusStyle.pinShortLabel(PinMode.ONCE) })
+
+            val unreadTexts = collectLabels(renderer.getListCellRendererComponent(list, sUnread, 1, false, false))
+            assertTrue(unreadTexts.any { it.contains("Docs Update") })
+            assertTrue(unreadTexts.any { it.contains("Result ready") })
+            assertTrue(unreadTexts.any { it == SessionStatusStyle.pinShortLabel(PinMode.PERMANENT) })
+
+            val idleTexts = collectLabels(renderer.getListCellRendererComponent(list, sIdle, 2, true, true))
+            assertTrue(idleTexts.any { it.contains("Scratch") })
+            assertTrue(idleTexts.any { it.contains("Idle") })
+            assertFalse(idleTexts.any { it == "1×" || it == "∞" })
+
+            // Live theme sync must run cleanly across header, dashboard, cards, and panel
+            panel.syncTheme()
+        } finally {
+            Disposer.dispose(panel)
         }
     }
 }

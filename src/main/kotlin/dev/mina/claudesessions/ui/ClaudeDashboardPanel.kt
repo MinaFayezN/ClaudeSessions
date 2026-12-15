@@ -12,7 +12,6 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -93,7 +92,7 @@ class ClaudeDashboardPanel(
         isOpaque = true
         background = SessionStatusStyle.HEADER_SURFACE_BG
         border = BorderFactory.createCompoundBorder(
-            BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
+            BorderFactory.createMatteBorder(0, 0, 1, 0, SessionStatusStyle.DIVIDER_COLOR),
             JBUI.Borders.empty(8, 12, 10, 12)
         )
 
@@ -105,11 +104,11 @@ class ClaudeDashboardPanel(
                 isOpaque = false
                 add(JBLabel("CLAUDE SESSIONS DASHBOARD").apply {
                     font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
-                    foreground = UIUtil.getContextHelpForeground()
+                    foreground = SessionStatusStyle.TEXT_SECONDARY
                 })
                 add(JBLabel("Local ~/.claude usage estimates").apply {
                     font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
-                    foreground = UIUtil.getContextHelpForeground()
+                    foreground = SessionStatusStyle.TEXT_SECONDARY
                 })
             }
 
@@ -134,8 +133,19 @@ class ClaudeDashboardPanel(
         add(topBar, BorderLayout.NORTH)
         add(grid, BorderLayout.CENTER)
 
-        dailySpendCard.setMetric("...", "Scanning local logs...", UIUtil.getLabelForeground())
-        monthlySpendCard.setMetric("...", "Scanning local logs...", UIUtil.getLabelForeground())
+        dailySpendCard.setMetric("...", "Scanning local logs...", SessionStatusStyle.TEXT_PRIMARY)
+        monthlySpendCard.setMetric("...", "Scanning local logs...", SessionStatusStyle.TEXT_PRIMARY)
+    }
+
+    fun syncTheme() {
+        if (isDisposed) return
+        background = SessionStatusStyle.HEADER_SURFACE_BG
+        border = BorderFactory.createCompoundBorder(
+            BorderFactory.createMatteBorder(0, 0, 1, 0, SessionStatusStyle.DIVIDER_COLOR),
+            JBUI.Borders.empty(8, 12, 10, 12)
+        )
+        revalidate()
+        repaint()
     }
 
     fun updateState(
@@ -159,7 +169,7 @@ class ClaudeDashboardPanel(
             summary.waitingCount > 0 -> SessionStatusStyle.WAITING_COLOR
             summary.unreadCount > 0 -> SessionStatusStyle.UNREAD_COLOR
             summary.runningCount > 0 -> SessionStatusStyle.RUNNING_COLOR
-            else -> UIUtil.getLabelForeground()
+            else -> SessionStatusStyle.TEXT_PRIMARY
         }
         activeCard.setMetric(total.toString(), activeBreakdown, activeAccent)
 
@@ -202,8 +212,8 @@ class ClaudeDashboardPanel(
     internal fun applyUsageSnapshot(snapshot: ClaudeUsageScanner.UsageSnapshot) {
         if (isDisposed) return
         if (!snapshot.dataAvailable) {
-            dailySpendCard.setMetric("$0.00", "No local ~/.claude logs yet", UIUtil.getContextHelpForeground())
-            monthlySpendCard.setMetric("$0.00", "No local ~/.claude logs yet", UIUtil.getContextHelpForeground())
+            dailySpendCard.setMetric("$0.00", "No local ~/.claude logs yet", SessionStatusStyle.TEXT_SECONDARY)
+            monthlySpendCard.setMetric("$0.00", "No local ~/.claude logs yet", SessionStatusStyle.TEXT_SECONDARY)
             return
         }
 
@@ -211,7 +221,7 @@ class ClaudeDashboardPanel(
         dailySpendCard.setMetric(
             ClaudeUsageScanner.formatUsd(snapshot.todayCostUsd),
             todayDetail,
-            UIUtil.getLabelForeground()
+            SessionStatusStyle.TEXT_PRIMARY
         )
 
         val monthLabel = snapshot.yearMonth.format(MONTH_FORMATTER).uppercase(Locale.US)
@@ -222,7 +232,7 @@ class ClaudeDashboardPanel(
         monthlySpendCard.setMetric(
             ClaudeUsageScanner.formatUsd(snapshot.monthCostUsd),
             monthDetail,
-            UIUtil.getLabelForeground()
+            SessionStatusStyle.TEXT_PRIMARY
         )
     }
 
@@ -234,19 +244,19 @@ class ClaudeDashboardPanel(
 
         private val titleLabel = JBLabel(initialTitle).apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = LEFT_ALIGNMENT
         }
 
         private val valueLabel = JBLabel("0").apply {
             font = UIUtil.getLabelFont().deriveFont(Font.BOLD, JBUI.scaleFontSize(17f).toFloat())
-            foreground = UIUtil.getLabelForeground()
+            foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = LEFT_ALIGNMENT
         }
 
         private val subtitleLabel = JBLabel(" ").apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = LEFT_ALIGNMENT
         }
 
@@ -283,7 +293,7 @@ class ClaudeDashboardPanel(
                 val arc = JBUI.scale(10)
                 g2.color = SessionStatusStyle.PILL_IDLE_BG
                 g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-                g2.color = JBColor.border()
+                g2.color = SessionStatusStyle.CARD_BORDER
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()
@@ -301,19 +311,19 @@ class ClaudeDashboardPanel(
 
         private val titleLabel = JBLabel("NEXT ATTENTION").apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = LEFT_ALIGNMENT
         }
 
         private val headlineLabel = JBLabel("All caught up").apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL).deriveFont(Font.BOLD)
-            foreground = UIUtil.getLabelForeground()
+            foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = LEFT_ALIGNMENT
         }
 
         private val detailLabel = JBLabel("No sessions waiting").apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = LEFT_ALIGNMENT
         }
 
@@ -357,7 +367,7 @@ class ClaudeDashboardPanel(
                 headlineLabel.foreground = if (runningCount > 0) {
                     SessionStatusStyle.RUNNING_COLOR
                 } else {
-                    UIUtil.getLabelForeground()
+                    SessionStatusStyle.TEXT_PRIMARY
                 }
                 detailLabel.text = if (runningCount > 0) "Working in background" else "No sessions waiting"
                 toolTipText = null
@@ -376,7 +386,7 @@ class ClaudeDashboardPanel(
                     g2.color = Color(accent.red, accent.green, accent.blue, 20)
                     g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
                 }
-                g2.color = accentBorder ?: JBColor.border()
+                g2.color = accentBorder ?: SessionStatusStyle.CARD_BORDER
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()

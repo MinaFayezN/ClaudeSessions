@@ -617,7 +617,6 @@ class SessionHeaderBar(
                 BorderFactory.createLineBorder(SessionStatusStyle.CARD_BORDER, 1),
                 JBUI.Borders.empty(4, 0, 4, 0)
             )
-            preferredSize = Dimension(JBUI.scale(264), preferredSize.height)
         }
 
         val liveRefreshers = mutableListOf<() -> Unit>()
@@ -853,8 +852,12 @@ class SessionHeaderBar(
             }
         }
 
-        val pref = container.preferredSize
-        container.preferredSize = Dimension(JBUI.scale(264), pref.height)
+        val computed = container.layout.preferredLayoutSize(container)
+        val menuWidth = maxOf(JBUI.scale(264), computed.width)
+        val menuHeight = computed.height.coerceAtLeast(JBUI.scale(220))
+        val exactSize = Dimension(menuWidth, menuHeight)
+        container.preferredSize = exactSize
+        container.minimumSize = exactSize
         return container
     }
 

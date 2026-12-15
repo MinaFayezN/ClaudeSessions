@@ -8,7 +8,6 @@
  */
 package dev.mina.claudesessions.ui
 
-import com.intellij.icons.AllIcons
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -144,7 +143,7 @@ object SessionSearchPopup {
         }.apply { isRepeats = false }
 
         init {
-            preferredSize = Dimension(JBUI.scale(680), JBUI.scale(440))
+            preferredSize = Dimension(JBUI.scale(680), JBUI.scale(450))
             background = SessionStatusStyle.SURFACE_PANEL_BG
 
             scopeCombo.setRenderer { _, value, _, isSelected, _ ->
@@ -341,32 +340,69 @@ object SessionSearchPopup {
         init {
             isOpaque = false
             alignmentX = Component.LEFT_ALIGNMENT
-            border = JBUI.Borders.empty(9, 12, 9, 12)
+            border = JBUI.Borders.empty(10, 12, 10, 12)
             cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
 
             val titleLabel = JBLabel(hit.title).apply {
-                font = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL).deriveFont(Font.BOLD)
+                font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).deriveFont(Font.BOLD)
                 foreground = SessionStatusStyle.TEXT_PRIMARY
             }
 
-            val dateLabel = JBLabel(hit.formattedDate()).apply {
-                font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
-                foreground = SessionStatusStyle.TEXT_SECONDARY
+            // Stitch primary blue Resume pill CTA in the top-right header row
+            var resumeHovered = false
+            val resumePill = object : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(4), 0)) {
+                override fun paintComponent(g: Graphics) {
+                    val g2 = g.create() as Graphics2D
+                    try {
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                        val arc = JBUI.scale(6)
+                        g2.color = if (resumeHovered) {
+                            SessionStatusStyle.PRIMARY_BUTTON_HOVER_BG
+                        } else {
+                            SessionStatusStyle.PRIMARY_BUTTON_BG
+                        }
+                        g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    } finally {
+                        g2.dispose()
+                    }
+                    super.paintComponent(g)
+                }
+            }.apply {
+                isOpaque = false
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                border = JBUI.Borders.empty(4, 10, 4, 10)
+                toolTipText = "Resume session ${hit.sessionId.take(12)} (--resume)"
+                val lbl = JBLabel("Resume").apply {
+                    font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
+                    foreground = Color.WHITE
+                }
+                add(lbl)
+                val btnMouse = object : MouseAdapter() {
+                    override fun mouseEntered(e: MouseEvent) {
+                        resumeHovered = true
+                        repaint()
+                    }
+
+                    override fun mouseExited(e: MouseEvent) {
+                        resumeHovered = false
+                        repaint()
+                    }
+
+                    override fun mousePressed(e: MouseEvent) {
+                        if (SwingUtilities.isLeftMouseButton(e)) {
+                            e.consume()
+                            onResume()
+                        }
+                    }
+                }
+                addMouseListener(btnMouse)
+                lbl.addMouseListener(btnMouse)
             }
 
-            val topRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            val topRow = JPanel(BorderLayout(JBUI.scale(10), 0)).apply {
                 isOpaque = false
                 add(titleLabel, BorderLayout.CENTER)
-                add(dateLabel, BorderLayout.EAST)
-            }
-
-            val resumeButton = JButton("Resume", AllIcons.Vcs.History).apply {
-                isFocusPainted = false
-                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-                font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).deriveFont(Font.BOLD)
-                margin = JBUI.insets(3, 10)
-                toolTipText = "Resume session ${hit.sessionId.take(12)} (--resume)"
-                addActionListener { onResume() }
+                add(resumePill, BorderLayout.EAST)
             }
 
             val centerStack = JPanel().apply {
@@ -379,8 +415,8 @@ object SessionSearchPopup {
                 if (!snippet.isNullOrBlank()) {
                     add(Box.createVerticalStrut(JBUI.scale(4)))
                     val snippetLabel = JBLabel(formatHighlightedSnippetHtml(snippet, hit.matchedTerm)).apply {
-                        font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
-                        foreground = UIUtil.getLabelForeground()
+                        font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
+                        foreground = SessionStatusStyle.TEXT_PRIMARY
                         alignmentX = Component.LEFT_ALIGNMENT
                     }
                     add(snippetLabel)
@@ -388,23 +424,19 @@ object SessionSearchPopup {
 
                 add(Box.createVerticalStrut(JBUI.scale(6)))
                 val metaParts = buildList {
+                    add(hit.formattedDate())
                     if (hit.matchCount > 0) add("${hit.matchCount} ${if (hit.matchCount == 1) "hit" else "hits"}")
-                    hit.gitBranch?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    add("id:${hit.sessionId.take(8)}")
+                    hit.gitBranch?.takeIf { it.isNotBlank() }?.let { add("branch: $it") }
+                    add("id: ${hit.sessionId.take(8)}")
                     if (hit.isArchived) add("archived")
                     hit.cwd?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
                 val metaLabel = JBLabel(metaParts.joinToString("  ·  ")).apply {
                     font = Font(Font.MONOSPACED, Font.PLAIN, JBUI.scaleFontSize(11f))
-                    foreground = UIUtil.getContextHelpForeground()
-                }
-                val footerRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
-                    isOpaque = false
+                    foreground = SessionStatusStyle.TEXT_SECONDARY
                     alignmentX = Component.LEFT_ALIGNMENT
-                    add(metaLabel, BorderLayout.CENTER)
-                    add(resumeButton, BorderLayout.EAST)
                 }
-                add(footerRow)
+                add(metaLabel)
             }
 
             add(centerStack, BorderLayout.CENTER)

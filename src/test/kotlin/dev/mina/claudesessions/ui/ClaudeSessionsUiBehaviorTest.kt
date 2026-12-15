@@ -17,10 +17,12 @@ import dev.mina.claudesessions.session.ClaudeSessionManager
 import dev.mina.claudesessions.settings.ClaudeSessionsSettings
 import dev.mina.claudesessions.settings.HeaderDensity
 import dev.mina.claudesessions.settings.PinMode
+import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
 import dev.mina.claudesessions.usage.ClaudeUsageScanner
 import java.awt.Component
 import java.awt.Container
 import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
 import java.time.YearMonth
@@ -237,6 +239,43 @@ class ClaudeSessionsUiBehaviorTest : BasePlatformTestCase() {
         } finally {
             Disposer.dispose(dashboard)
         }
+    }
+
+    fun testBareEscapeForwardsToClaudeAndPreventsEditorFocusSteal() {
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val provider = ClaudeTerminalSettingsProvider(settings)
+        assertTrue("Terminal must override IDE shortcuts so Esc reaches Claude Code", provider.overrideIdeShortcuts())
+
+        val source = JPanel()
+        var escapeSent = 0
+
+        // 1. Bare Esc KEY_PRESSED -> sends 0x1B and consumes event so TerminalEscapeKeyListener skips it
+        val bareEsc = KeyEvent(source, KeyEvent.KEY_PRESSED, System.currentTimeMillis(), 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED)
+        assertTrue(ClaudeSession.forwardBareEscapeIfNeeded(bareEsc) { escapeSent++ })
+        assertEquals(1, escapeSent)
+        assertTrue(bareEsc.isConsumed)
+
+        // 2. Already consumed Esc -> does not double-send
+        assertFalse(ClaudeSession.forwardBareEscapeIfNeeded(bareEsc) { escapeSent++ })
+        assertEquals(1, escapeSent)
+
+        // 3. Shift+Esc -> left untouched so user can still jump back to editor
+        val shiftEsc = KeyEvent(
+            source,
+            KeyEvent.KEY_PRESSED,
+            System.currentTimeMillis(),
+            InputEvent.SHIFT_DOWN_MASK,
+            KeyEvent.VK_ESCAPE,
+            KeyEvent.CHAR_UNDEFINED
+        )
+        assertFalse(ClaudeSession.forwardBareEscapeIfNeeded(shiftEsc) { escapeSent++ })
+        assertEquals(1, escapeSent)
+        assertFalse(shiftEsc.isConsumed)
+
+        // 4. KEY_RELEASED Esc -> ignored (no double-send)
+        val releasedEsc = KeyEvent(source, KeyEvent.KEY_RELEASED, System.currentTimeMillis(), 0, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED)
+        assertFalse(ClaudeSession.forwardBareEscapeIfNeeded(releasedEsc) { escapeSent++ })
+        assertEquals(1, escapeSent)
     }
 
     private fun createTestHeaderBar(manager: ClaudeSessionManager): SessionHeaderBar {

@@ -58,6 +58,12 @@ class ClaudeTerminalSettingsProvider(
 
     override fun scrollToBottomOnTyping(): Boolean = true
 
+    /**
+     * Route terminal shortcuts (including bare `Esc`, `Ctrl+C`, `Ctrl+R`, etc.) to Claude Code
+     * instead of letting IntelliJ's global keymap intercept them while the terminal has focus.
+     */
+    override fun overrideIdeShortcuts(): Boolean = true
+
     companion object {
         private const val DEFAULT_FALLBACK_FONT_SIZE = 13f
     }

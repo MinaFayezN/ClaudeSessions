@@ -14,6 +14,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.terminal.JBTerminalWidget
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.EnvironmentUtil
 import com.pty4j.PtyProcess
 import com.pty4j.PtyProcessBuilder
@@ -25,6 +26,7 @@ import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
 import dev.mina.claudesessions.terminal.SessionTtyConnector
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+import java.awt.event.KeyEvent
 import java.nio.file.Path
 import java.util.UUID
 import javax.swing.JComponent
@@ -185,6 +187,22 @@ class ClaudeSession(
                 }
             )
 
+            // Forward bare Esc directly to the PTY before IntelliJ's TerminalEscapeKeyListener
+            // can intercept it and move focus away to the editor (critical for Claude Code menus like /mcp).
+            widget.terminalPanel.addPreKeyEventHandler { keyEvent ->
+                if (!isDisposed) {
+                    forwardBareEscapeIfNeeded(keyEvent) {
+                        AppExecutorUtil.getAppExecutorService().execute {
+                            try {
+                                connector.write(byteArrayOf(0x1B))
+                            } catch (_: Exception) {
+                                // Process may have exited concurrently
+                            }
+                        }
+                    }
+                }
+            }
+
             widget.start(connector)
 
             process.onExit().thenAccept { exitedProcess ->
@@ -286,6 +304,26 @@ class ClaudeSession(
             isDisposed = true
             teardownCurrentProcessLocked()
             hookServerRef = null
+        }
+    }
+
+    companion object {
+        /**
+         * Intercepts a bare `Esc` `KEY_PRESSED` event before IntelliJ's `TerminalEscapeKeyListener`
+         * can consume it to switch focus to the editor, forwarding `0x1B` directly to Claude Code.
+         * Modified shortcuts like `Shift+Esc` are left untouched so users can still return focus to the editor.
+         */
+        internal fun forwardBareEscapeIfNeeded(event: KeyEvent, sendEscape: () -> Unit): Boolean {
+            if (event.id == KeyEvent.KEY_PRESSED &&
+                event.keyCode == KeyEvent.VK_ESCAPE &&
+                event.modifiersEx == 0 &&
+                !event.isConsumed
+            ) {
+                sendEscape()
+                event.consume()
+                return true
+            }
+            return false
         }
     }
 }

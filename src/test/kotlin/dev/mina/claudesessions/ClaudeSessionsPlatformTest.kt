@@ -488,4 +488,88 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
             Disposer.dispose(panel)
         }
     }
+
+    fun testStitchContextMenuTogglesPinCheckmarksLiveInPlace() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val s1 = ClaudeSession(project, "OAuth Refresh", id = "ctx-1", testComponentOverride = JPanel())
+        manager.registerTestSession(s1, select = true)
+
+        var closedCount = 0
+        val headerBar = SessionHeaderBar(
+            project = project,
+            onSelectSession = {},
+            onNewSession = {},
+            onRecentSessions = {},
+            onSearchSessions = {},
+            onResumeSession = {},
+            onToggleDashboard = {},
+            onPinSession = { id, mode -> manager.pinSession(id, mode) },
+            onUnpinSession = { id -> manager.unpinSession(id) },
+            onCloseSession = {},
+            onCloseExitedSessions = {},
+            onCloseIdleSessions = {},
+            onRestartSession = {},
+            onRenameSession = { _, _ -> },
+            onJumpToStatus = {}
+        )
+        try {
+            val menu = headerBar.buildSessionContextMenuPanel(
+                session = s1,
+                pinModeProvider = { manager.pinModeFor(s1) },
+                onClosePopup = { closedCount++ }
+            )
+
+            fun findRowLabel(comp: java.awt.Component, text: String): JLabel? {
+                if (comp is JLabel && comp.text == text) return comp
+                if (comp is Container) {
+                    for (child in comp.components) {
+                        findRowLabel(child, text)?.let { return it }
+                    }
+                }
+                return null
+            }
+
+            fun clickLabel(label: JLabel) {
+                val event = java.awt.event.MouseEvent(
+                    label,
+                    java.awt.event.MouseEvent.MOUSE_PRESSED,
+                    System.currentTimeMillis(),
+                    java.awt.event.InputEvent.BUTTON1_DOWN_MASK,
+                    2,
+                    2,
+                    1,
+                    false,
+                    java.awt.event.MouseEvent.BUTTON1
+                )
+                label.mouseListeners.forEach { it.mousePressed(event) }
+            }
+
+            val pinOnceLabel = findRowLabel(menu, "Pin for Next Launch (Once)")!!
+            val pinPermLabel = findRowLabel(menu, "Pin Permanently")!!
+            val unpinLabel = findRowLabel(menu, "Unpin Session")!!
+
+            // 1. Click "Pin for Next Launch (Once)" -> pins ONCE and keeps popup open
+            clickLabel(pinOnceLabel)
+            assertEquals(PinMode.ONCE, manager.pinModeFor(s1))
+            assertEquals(0, closedCount)
+            assertTrue(pinOnceLabel.font.isBold)
+            assertFalse(pinPermLabel.font.isBold)
+
+            // 2. Click "Pin Permanently" -> switches live to PERMANENT and unchecks ONCE
+            clickLabel(pinPermLabel)
+            assertEquals(PinMode.PERMANENT, manager.pinModeFor(s1))
+            assertEquals(0, closedCount)
+            assertFalse(pinOnceLabel.font.isBold)
+            assertTrue(pinPermLabel.font.isBold)
+
+            // 3. Click "Unpin Session" -> clears pin live in-place
+            clickLabel(unpinLabel)
+            assertNull(manager.pinModeFor(s1))
+            assertEquals(0, closedCount)
+            assertFalse(pinOnceLabel.font.isBold)
+            assertFalse(pinPermLabel.font.isBold)
+        } finally {
+            Disposer.dispose(headerBar)
+        }
+    }
 }

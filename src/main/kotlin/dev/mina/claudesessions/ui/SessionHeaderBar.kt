@@ -22,6 +22,7 @@ import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -479,7 +480,7 @@ class SessionHeaderBar(
             .setItemChosenCallback { chosen ->
                 onSelectSession(chosen.id)
             }
-            .setMinSize(Dimension(JBUI.scale(340), JBUI.scale(90)))
+            .setMinSize(Dimension(JBUI.scale(360), JBUI.scale(96)))
             .createPopup()
             .showUnderneathOf(switcherButton)
     }
@@ -577,76 +578,284 @@ class SessionHeaderBar(
 
     private fun showNativeCardContextMenu(session: ClaudeSession, invoker: JComponent) {
         val manager = ClaudeSessionManager.getInstance(project)
-        val group = DefaultActionGroup()
-        group.add(simpleAction("Rename Session...", AllIcons.Actions.Edit) {
-            promptRename(session)
-        })
-        group.add(simpleAction("Restart Session", AllIcons.Actions.Restart) {
-            onRestartSession(session.id)
-        })
-        group.add(Separator.create("Auto-Open on Next Launch"))
-        group.add(simpleToggle(
-            text = "Pin for Next Launch (1× Once)",
-            isSelectedProvider = { manager.pinModeFor(session) == PinMode.ONCE }
-        ) { selected ->
-            if (selected) onPinSession(session.id, PinMode.ONCE) else onUnpinSession(session.id)
-        })
-        group.add(simpleToggle(
-            text = "Pin Forever (∞ Always)",
-            isSelectedProvider = { manager.pinModeFor(session) == PinMode.PERMANENT }
-        ) { selected ->
-            if (selected) onPinSession(session.id, PinMode.PERMANENT) else onUnpinSession(session.id)
-        })
-        group.add(object : DumbAwareAction("Unpin Session", null, AllIcons.General.Remove) {
-            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-            override fun update(e: AnActionEvent) {
-                e.presentation.isEnabled = manager.pinModeFor(session) != null
+        var popupRef: JBPopup? = null
+        val menuPanel = buildSessionContextMenuPanel(
+            session = session,
+            pinModeProvider = { manager.pinModeFor(session) },
+            onClosePopup = { popupRef?.cancel() }
+        )
+
+        val popup = JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(menuPanel, menuPanel)
+            .setFocusable(true)
+            .setRequestFocus(true)
+            .setCancelOnClickOutside(true)
+            .setCancelOnOtherWindowOpen(true)
+            .createPopup()
+        popupRef = popup
+        popup.showUnderneathOf(invoker)
+    }
+
+    /**
+     * Stitch-exact JetBrains Islands Tab Context Menu (`node_9609522099647841694`).
+     *
+     * Renders amber hollow pushpin (`Pin for Next Launch (Once)`), blue filled pushpin (`Pin Permanently`),
+     * live blue right-aligned checkmarks with highlighted active row, `AUTO-OPEN ON NEXT LAUNCH` eyebrow,
+     * dynamic `Unpin Session`, and destructive red `Close Session` — updating pin state live in-place
+     * without closing the menu.
+     */
+    internal fun buildSessionContextMenuPanel(
+        session: ClaudeSession,
+        pinModeProvider: () -> PinMode?,
+        onClosePopup: () -> Unit
+    ): JPanel {
+        val container = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = true
+            background = SessionStatusStyle.MENU_SURFACE_BG
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(SessionStatusStyle.CARD_BORDER, 1),
+                JBUI.Borders.empty(4, 0, 4, 0)
+            )
+            preferredSize = Dimension(JBUI.scale(264), preferredSize.height)
+        }
+
+        val liveRefreshers = mutableListOf<() -> Unit>()
+        fun refreshLiveRows() {
+            liveRefreshers.forEach { it() }
+            container.revalidate()
+            container.repaint()
+        }
+
+        fun addDivider() {
+            val sep = JPanel().apply {
+                isOpaque = true
+                background = SessionStatusStyle.DIVIDER_COLOR
+                preferredSize = Dimension(JBUI.scale(264), 1)
+                minimumSize = Dimension(0, 1)
+                maximumSize = Dimension(Int.MAX_VALUE, 1)
+            }
+            val wrap = JPanel(BorderLayout()).apply {
+                isOpaque = false
+                border = JBUI.Borders.empty(4, 0, 4, 0)
+                add(sep, BorderLayout.CENTER)
+                maximumSize = Dimension(Int.MAX_VALUE, JBUI.scale(9))
+            }
+            container.add(wrap)
+        }
+
+        fun addEyebrow(text: String) {
+            val label = JBLabel(text.uppercase()).apply {
+                font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD, JBUI.scaleFontSize(10f).toFloat())
+                foreground = SessionStatusStyle.TEXT_SECONDARY
+                border = JBUI.Borders.empty(4, 12, 4, 12)
+                alignmentX = Component.LEFT_ALIGNMENT
+            }
+            val row = JPanel(BorderLayout()).apply {
+                isOpaque = false
+                add(label, BorderLayout.WEST)
+                maximumSize = Dimension(Int.MAX_VALUE, JBUI.scale(22))
+            }
+            container.add(row)
+        }
+
+        fun addMenuRow(
+            text: String,
+            icon: Icon?,
+            destructive: Boolean = false,
+            checkedProvider: (() -> Boolean)? = null,
+            enabledProvider: (() -> Boolean)? = null,
+            keepOpenOnClick: Boolean = false,
+            onClick: () -> Unit
+        ) {
+            var hovered = false
+            val checkIcon = CheckmarkGlyphIcon(sizePx = 14)
+
+            val iconLabel = JBLabel(icon).apply {
+                preferredSize = Dimension(JBUI.scale(16), JBUI.scale(16))
+                horizontalAlignment = JBLabel.CENTER
+            }
+            val textLabel = JBLabel(text).apply {
+                font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+            }
+            val checkLabel = JBLabel(checkIcon).apply {
+                preferredSize = Dimension(JBUI.scale(16), JBUI.scale(16))
+                horizontalAlignment = JBLabel.CENTER
+                isVisible = false
             }
 
-            override fun actionPerformed(e: AnActionEvent) {
-                onUnpinSession(session.id)
+            val leftGroup = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+                isOpaque = false
+                add(iconLabel)
+                add(textLabel)
             }
-        })
-        group.addSeparator()
-        group.add(simpleAction("New Session", AllIcons.General.Add) {
+
+            val row = object : JPanel(BorderLayout(JBUI.scale(8), 0)) {
+                override fun paintComponent(g: Graphics) {
+                    val isEnabled = enabledProvider?.invoke() ?: true
+                    val isChecked = checkedProvider?.invoke() ?: false
+                    g.color = when {
+                        !isEnabled -> SessionStatusStyle.MENU_SURFACE_BG
+                        hovered -> SessionStatusStyle.MENU_HOVER_ROW_BG
+                        isChecked -> SessionStatusStyle.MENU_SELECTED_ROW_BG
+                        else -> SessionStatusStyle.MENU_SURFACE_BG
+                    }
+                    g.fillRect(0, 0, width, height)
+                    super.paintComponent(g)
+                }
+            }.apply {
+                isOpaque = false
+                border = JBUI.Borders.empty(6, 12, 6, 12)
+                maximumSize = Dimension(Int.MAX_VALUE, JBUI.scale(30))
+                add(leftGroup, BorderLayout.CENTER)
+                add(checkLabel, BorderLayout.EAST)
+            }
+
+            fun syncRowState() {
+                val isEnabled = enabledProvider?.invoke() ?: true
+                val isChecked = checkedProvider?.invoke() ?: false
+                checkLabel.isVisible = isChecked
+                val baseFont = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                textLabel.font = baseFont.deriveFont(if (isChecked) Font.BOLD else Font.PLAIN)
+                textLabel.foreground = when {
+                    !isEnabled -> SessionStatusStyle.IDLE_COLOR
+                    destructive -> SessionStatusStyle.EXITED_ERROR_COLOR
+                    else -> SessionStatusStyle.TEXT_PRIMARY
+                }
+                row.cursor = if (isEnabled) {
+                    Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                } else {
+                    Cursor.getDefaultCursor()
+                }
+                row.repaint()
+            }
+
+            syncRowState()
+            liveRefreshers.add(::syncRowState)
+
+            val handler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    row.repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    val pt = SwingUtilities.convertPoint(e.component, e.point, row)
+                    if (!row.contains(pt)) {
+                        hovered = false
+                        row.repaint()
+                    }
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (!SwingUtilities.isLeftMouseButton(e)) return
+                    if (enabledProvider != null && !enabledProvider()) return
+                    onClick()
+                    if (keepOpenOnClick) {
+                        refreshLiveRows()
+                    } else {
+                        onClosePopup()
+                    }
+                }
+            }
+            row.addMouseListener(handler)
+            leftGroup.addMouseListener(handler)
+            iconLabel.addMouseListener(handler)
+            textLabel.addMouseListener(handler)
+            checkLabel.addMouseListener(handler)
+            container.add(row)
+        }
+
+        // Primary session actions
+        addMenuRow("Rename Session...", AllIcons.Actions.Edit) {
+            promptRename(session)
+        }
+        addMenuRow("Restart Session", AllIcons.Actions.Restart) {
+            onRestartSession(session.id)
+        }
+
+        addDivider()
+        addEyebrow("Auto-Open on Next Launch")
+
+        // Stitch Pin Once (amber hollow pushpin + live blue checkmark)
+        addMenuRow(
+            text = "Pin for Next Launch (Once)",
+            icon = PinGlyphIcon(PinMode.ONCE, sizePx = 14),
+            checkedProvider = { pinModeProvider() == PinMode.ONCE },
+            keepOpenOnClick = true
+        ) {
+            if (pinModeProvider() == PinMode.ONCE) {
+                onUnpinSession(session.id)
+            } else {
+                onPinSession(session.id, PinMode.ONCE)
+            }
+        }
+
+        // Stitch Pin Permanently (blue filled pushpin + live blue checkmark)
+        addMenuRow(
+            text = "Pin Permanently",
+            icon = PinGlyphIcon(PinMode.PERMANENT, sizePx = 14),
+            checkedProvider = { pinModeProvider() == PinMode.PERMANENT },
+            keepOpenOnClick = true
+        ) {
+            if (pinModeProvider() == PinMode.PERMANENT) {
+                onUnpinSession(session.id)
+            } else {
+                onPinSession(session.id, PinMode.PERMANENT)
+            }
+        }
+
+        // Dynamic Unpin Session (crossed-out pin, enabled whenever pinned)
+        addMenuRow(
+            text = "Unpin Session",
+            icon = UnpinGlyphIcon(
+                colorProvider = {
+                    if (pinModeProvider() != null) SessionStatusStyle.TEXT_SECONDARY else SessionStatusStyle.IDLE_COLOR
+                },
+                sizePx = 14
+            ),
+            enabledProvider = { pinModeProvider() != null },
+            keepOpenOnClick = true
+        ) {
+            onUnpinSession(session.id)
+        }
+
+        addDivider()
+
+        addMenuRow("New Session", AllIcons.General.Add) {
             onNewSession()
-        })
-        group.add(simpleAction("Recent Sessions...", AllIcons.Vcs.History) {
+        }
+        addMenuRow("Recent Sessions...", AllIcons.Vcs.History) {
             onRecentSessions(recentSessionsButton)
-        })
-        group.add(simpleAction("Search Sessions...", AllIcons.Actions.Search) {
+        }
+        addMenuRow("Search Sessions...", AllIcons.Actions.Search) {
             onSearchSessions(searchSessionButton)
-        })
-        group.add(simpleAction("Resume by ID...", AllIcons.Actions.Execute) {
+        }
+        addMenuRow("Resume by ID...", AllIcons.Actions.Execute) {
             onResumeSession()
-        })
-        group.addSeparator()
-        group.add(simpleAction("Close Session", AllIcons.Actions.Close) {
+        }
+
+        addDivider()
+
+        addMenuRow("Close Session", AllIcons.Actions.Close, destructive = true) {
             requestClose(session)
-        })
+        }
         if (currentSessions.size > 1) {
-            group.add(simpleAction("Close Other Sessions", null) {
+            addMenuRow("Close Other Sessions", null) {
                 currentSessions
                     .filter { it.id != session.id }
                     .forEach { onCloseSession(it.id) }
-            })
+            }
         }
         if (currentSessions.any { it.status == SessionStatus.EXITED }) {
-            group.add(simpleAction("Close Exited Sessions", null) {
+            addMenuRow("Close Exited Sessions", null) {
                 onCloseExitedSessions()
-            })
+            }
         }
 
-        val dataContext = DataManager.getInstance().getDataContext(invoker)
-        JBPopupFactory.getInstance()
-            .createActionGroupPopup(
-                session.displayTitle,
-                group,
-                dataContext,
-                JBPopupFactory.ActionSelectionAid.SPEEDSEARCH,
-                true
-            )
-            .showUnderneathOf(invoker)
+        val pref = container.preferredSize
+        container.preferredSize = Dimension(JBUI.scale(264), pref.height)
+        return container
     }
 
     private fun simpleAction(text: String, icon: Icon?, onRun: () -> Unit): AnAction {
@@ -963,12 +1172,16 @@ class SessionHeaderBar(
                     snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"
             }
 
+            val pinTag = ClaudeSessionManager.getInstance(project).pinModeFor(session)
+                ?.let { " · ${SessionStatusStyle.pinSubtitleTag(it)}" }
+                ?: ""
+
             if (!showElapsed || snap.status == SessionStatus.EXITED) {
-                return base
+                return "$base$pinTag"
             }
 
             val elapsed = SessionStatusStyle.formatElapsed(snap.stateEnteredEpochMs, nowEpochMs)
-            return "$base · $elapsed"
+            return "$base$pinTag · $elapsed"
         }
 
         private fun buildTooltip(): String {
@@ -985,7 +1198,8 @@ class SessionHeaderBar(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                val arc = JBUI.scale(10)
+                val arc = JBUI.scale(8)
+                val pinMode = ClaudeSessionManager.getInstance(project).pinModeFor(session)
 
                 val bgColor = when {
                     isActive -> SessionStatusStyle.PILL_SELECTED_BG
@@ -1005,21 +1219,24 @@ class SessionHeaderBar(
                 val borderColor = when {
                     snap.status == SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_BORDER_COLOR
                     snap.status == SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_BORDER_COLOR
+                    pinMode == PinMode.ONCE -> SessionStatusStyle.PIN_ONCE_BORDER
+                    pinMode == PinMode.PERMANENT -> SessionStatusStyle.PIN_PERMANENT_BORDER
                     isActive -> SessionStatusStyle.CARD_ACTIVE_BORDER
                     else -> SessionStatusStyle.CARD_BORDER
                 }
                 g2.color = borderColor
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
 
-                // Crisp 3px bottom accent bar on the selected session card
+                // Crisp 3px bottom accent bar on the selected session card (Stitch style)
                 if (isActive) {
-                    val accent = when (snap.status) {
-                        SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
-                        SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_COLOR
+                    val accent = when {
+                        snap.status == SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
+                        snap.status == SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_COLOR
+                        pinMode == PinMode.ONCE -> SessionStatusStyle.PIN_ONCE_COLOR
                         else -> SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR
                     }
                     g2.color = accent
-                    val barInset = JBUI.scale(10)
+                    val barInset = JBUI.scale(8)
                     val barHeight = JBUI.scale(3)
                     g2.fillRoundRect(
                         barInset,
@@ -1413,37 +1630,7 @@ class SessionHeaderBar(
         private val onClick: (() -> Unit)? = null
     ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(3), 0)) {
 
-        private val pinGlyph = object : JComponent() {
-            init {
-                val w = JBUI.scale(9)
-                val h = JBUI.scale(11)
-                preferredSize = Dimension(w, h)
-                minimumSize = Dimension(w, h)
-                maximumSize = Dimension(w, h)
-            }
-
-            override fun paintComponent(g: Graphics) {
-                val g2 = g.create() as Graphics2D
-                try {
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                    g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
-                    g2.color = SessionStatusStyle.pinColorFor(mode)
-                    val cx = width / 2
-                    val headR = JBUI.scale(2)
-                    val topY = JBUI.scale(1)
-                    if (mode == PinMode.PERMANENT) {
-                        g2.fillOval(cx - headR, topY, headR * 2, headR * 2)
-                    } else {
-                        g2.stroke = BasicStroke(1.3f)
-                        g2.drawOval(cx - headR, topY, headR * 2, headR * 2)
-                    }
-                    g2.stroke = BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-                    g2.drawLine(cx, topY + headR * 2, cx, height - JBUI.scale(1))
-                } finally {
-                    g2.dispose()
-                }
-            }
-        }
+        private val pinGlyph = JBLabel(PinGlyphIcon(mode, sizePx = 12))
 
         private val label = JBLabel(SessionStatusStyle.pinShortLabel(mode)).apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI).deriveFont(Font.BOLD)
@@ -1509,7 +1696,7 @@ class SessionHeaderBar(
         ): Component {
             val row = JPanel(BorderLayout(JBUI.scale(10), 0)).apply {
                 isOpaque = true
-                border = JBUI.Borders.empty(7, 10, 7, 10)
+                border = JBUI.Borders.empty(8, 12, 8, 12)
                 background = if (isSelected) {
                     UIUtil.getListSelectionBackground(true)
                 } else {

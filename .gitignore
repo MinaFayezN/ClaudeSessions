@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IntelliJ Platform
+.intellijPlatform/
+.kotlin/
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+
+# Local secrets, signing keys, and scratch files
+local/
+*.pem
+*.key
+*.crt
+*.jks
+*.p12
+
+# OS
+.DS_Store
+Thumbs.db

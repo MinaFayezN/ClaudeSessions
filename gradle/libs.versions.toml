@@ -1,0 +1,7 @@
+[versions]
+junit = "4.13.2"
+mockk = "1.14.13"
+
+[libraries]
+junit = { module = "junit:junit", version.ref = "junit" }
+mockk = { module = "io.mockk:mockk", version.ref = "mockk" }

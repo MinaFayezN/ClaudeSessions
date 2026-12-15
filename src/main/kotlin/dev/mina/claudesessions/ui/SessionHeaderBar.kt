@@ -1,0 +1,1405 @@
+/*
+ * Copyright (C) 2026 Mina Fayez
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+package dev.mina.claudesessions.ui
+
+import com.intellij.icons.AllIcons
+import com.intellij.ide.DataManager
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.Separator
+import com.intellij.openapi.actionSystem.ToggleAction
+import com.intellij.openapi.options.ShowSettingsUtil
+import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.PopupStep
+import com.intellij.openapi.ui.popup.util.BaseListPopupStep
+import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import dev.mina.claudesessions.model.SessionStatus
+import dev.mina.claudesessions.session.ClaudeSession
+import dev.mina.claudesessions.session.ClaudeSessionManager
+import dev.mina.claudesessions.settings.ClaudeSessionsConfigurable
+import dev.mina.claudesessions.settings.ClaudeSessionsSettings
+import dev.mina.claudesessions.settings.HeaderDensity
+import dev.mina.claudesessions.settings.PinMode
+import java.awt.BasicStroke
+import java.awt.BorderLayout
+import java.awt.Color
+import java.awt.Cursor
+import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
+import java.awt.RenderingHints
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import javax.swing.BorderFactory
+import javax.swing.Box
+import javax.swing.BoxLayout
+import javax.swing.Icon
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.ScrollPaneConstants
+import javax.swing.SwingUtilities
+import javax.swing.Timer
+
+/**
+ * Deterministic, IDE-native top session header bar built on a strict 4/8px grid.
+ *
+ * Uses `GridBagLayout` inside every [SessionCard] for pixel-exact padding and zero 2-line clipping,
+ * and IntelliJ's native [JBPopupFactory.createActionGroupPopup] for the `⋯` options and card menus.
+ */
+class SessionHeaderBar(
+    private val project: Project,
+    private val onSelectSession: (String) -> Unit,
+    private val onNewSession: () -> Unit,
+    private val onRecentSessions: (JComponent) -> Unit,
+    private val onSearchSessions: (JComponent) -> Unit,
+    private val onResumeSession: () -> Unit,
+    private val onToggleDashboard: () -> Unit,
+    private val onPinSession: (String, PinMode) -> Unit,
+    private val onUnpinSession: (String) -> Unit,
+    private val onCloseSession: (String) -> Unit,
+    private val onCloseExitedSessions: () -> Unit,
+    private val onCloseIdleSessions: () -> Unit,
+    private val onRestartSession: (String) -> Unit,
+    private val onRenameSession: (String, String?) -> Unit,
+    private val onJumpToStatus: (SessionStatus) -> Unit
+) : JPanel(BorderLayout()), Disposable {
+
+    private enum class SessionFilter(val label: String) {
+        ALL("All Sessions"),
+        ATTENTION("Needs Attention"),
+        RUNNING("Running Only")
+    }
+
+    private var activeFilter: SessionFilter = SessionFilter.ALL
+
+    private val pillsContainer = JPanel().apply {
+        layout = BoxLayout(this, BoxLayout.X_AXIS)
+        isOpaque = false
+        border = JBUI.Borders.empty(6, 10, 6, 8)
+    }
+
+    private val scrollPane = JBScrollPane(
+        pillsContainer,
+        ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER,
+        ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+    ).apply {
+        border = JBUI.Borders.empty()
+        isOpaque = false
+        viewport.isOpaque = false
+        addMouseWheelListener { e ->
+            scrollBy(e.unitsToScroll * 40)
+        }
+    }
+
+    private val scrollLeftButton = createHeaderIconButton(
+        icon = AllIcons.General.ArrowLeft,
+        tooltip = "Scroll sessions left"
+    ) { scrollBy(-180) }.apply { isVisible = false }
+
+    private val scrollRightButton = createHeaderIconButton(
+        icon = AllIcons.General.ArrowRight,
+        tooltip = "Scroll sessions right"
+    ) { scrollBy(180) }.apply { isVisible = false }
+
+    private val scrollArea = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(scrollLeftButton, BorderLayout.WEST)
+        add(scrollPane, BorderLayout.CENTER)
+        add(scrollRightButton, BorderLayout.EAST)
+    }
+
+    private val filterChip = StatusSummaryChip(
+        accentColor = SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR,
+        tooltip = "Click to clear session filter"
+    ) {
+        activeFilter = SessionFilter.ALL
+        rebuildFromCache()
+    }.apply { isVisible = false }
+
+    private val waitingChip = StatusSummaryChip(
+        accentColor = SessionStatusStyle.WAITING_COLOR,
+        tooltip = "Jump to next Claude session waiting for action"
+    ) { onJumpToStatus(SessionStatus.WAITING_FOR_ACTION) }.apply { isVisible = false }
+
+    private val unreadChip = StatusSummaryChip(
+        accentColor = SessionStatusStyle.UNREAD_COLOR,
+        tooltip = "Jump to next Claude session with an unread result"
+    ) { onJumpToStatus(SessionStatus.UNREAD_RESULT) }.apply { isVisible = false }
+
+    private val runningChip = StatusSummaryChip(
+        accentColor = SessionStatusStyle.RUNNING_COLOR,
+        tooltip = "Jump to next running Claude session"
+    ) { onJumpToStatus(SessionStatus.RUNNING) }.apply { isVisible = false }
+
+    private val switcherButton = HeaderPillButton(
+        text = "2",
+        icon = AllIcons.General.ChevronDown,
+        isPrimary = false,
+        tooltip = "Switch between all Claude sessions"
+    ) { showSessionsPopup() }.apply { isVisible = false }
+
+    private val newSessionButton = HeaderPillButton(
+        text = "New",
+        icon = AllIcons.General.Add,
+        isPrimary = true,
+        tooltip = "Start a new Claude Code session"
+    ) { onNewSession() }
+
+    private val recentSessionsButton: HeaderPillButton = HeaderPillButton(
+        text = "Recent",
+        icon = AllIcons.Vcs.History,
+        isPrimary = false,
+        tooltip = "Show recently used Claude sessions and resume any of them"
+    ) { onRecentSessions(it) }
+
+    private val searchSessionButton: HeaderPillButton = HeaderPillButton(
+        text = "Search",
+        icon = AllIcons.Actions.Search,
+        isPrimary = false,
+        tooltip = "Search past Claude sessions by keyword and resume"
+    ) { onSearchSessions(it) }
+
+    private val resumeSessionButton = HeaderPillButton(
+        text = "Resume ID",
+        icon = AllIcons.Actions.Execute,
+        isPrimary = false,
+        tooltip = "Resume a Claude session directly by ID (--resume)"
+    ) { onResumeSession() }
+
+    private val dashboardToggle = DashboardToggleSwitch(
+        labelText = "Dashboard",
+        tooltip = "Toggle the top sessions & Claude spend dashboard"
+    ) { onToggleDashboard() }
+
+    private val moreButton = createHeaderIconButton(
+        icon = AllIcons.Actions.More,
+        tooltip = "View options, terminal font size & cleanup actions"
+    ) { showNativeOptionsPopup() }
+
+    private val settingsButton = createHeaderIconButton(
+        icon = AllIcons.General.Settings,
+        tooltip = "Claude Sessions Settings"
+    ) { openSettings() }
+
+    private val verticalDivider = object : JComponent() {
+        init {
+            preferredSize = Dimension(JBUI.scale(1), JBUI.scale(20))
+            minimumSize = Dimension(JBUI.scale(1), JBUI.scale(20))
+            maximumSize = Dimension(JBUI.scale(1), JBUI.scale(20))
+        }
+
+        override fun paintComponent(g: Graphics) {
+            g.color = JBColor.border()
+            g.fillRect(0, 0, width, height)
+        }
+    }
+
+    private val rightControls = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
+        isOpaque = false
+        border = JBUI.Borders.empty(0, 6, 0, 10)
+        add(filterChip)
+        add(waitingChip)
+        add(unreadChip)
+        add(runningChip)
+        add(switcherButton)
+        add(verticalDivider)
+        add(newSessionButton)
+        add(recentSessionsButton)
+        add(searchSessionButton)
+        add(resumeSessionButton)
+        add(dashboardToggle)
+        add(moreButton)
+        add(settingsButton)
+    }
+
+    private val rightWrapper = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        val inner = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            add(Box.createVerticalGlue())
+            add(rightControls)
+            add(Box.createVerticalGlue())
+        }
+        add(inner, BorderLayout.CENTER)
+    }
+
+    private var currentSessions: List<ClaudeSession> = emptyList()
+    private var currentActiveId: String? = null
+    private var currentSummary: ClaudeSessionManager.AttentionSummary =
+        ClaudeSessionManager.AttentionSummary(0, 0, 0, 0, null)
+    private var pulsePhase: Double = 0.0
+    private val cardRefs = mutableListOf<SessionCard>()
+
+    private val pulseTimer = Timer(90) {
+        if (isShowing) {
+            pulsePhase = (pulsePhase + 0.35) % (2.0 * Math.PI)
+            pillsContainer.repaint()
+        }
+    }
+
+    private val elapsedTimer = Timer(5000) {
+        if (cardRefs.isNotEmpty() && isShowing) {
+            val now = System.currentTimeMillis()
+            for (card in cardRefs) {
+                card.refreshElapsedSubtitle(now)
+            }
+        }
+    }
+
+    init {
+        isOpaque = true
+        background = SessionStatusStyle.HEADER_SURFACE_BG
+        border = BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border())
+        applyDensityHeight(ClaudeSessionsSettings.getInstance(project).headerDensity)
+
+        add(scrollArea, BorderLayout.CENTER)
+        add(rightWrapper, BorderLayout.EAST)
+
+        scrollPane.viewport.addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(e: ComponentEvent?) {
+                updateScrollButtonsVisibility()
+            }
+        })
+        scrollPane.horizontalScrollBar.addAdjustmentListener {
+            updateScrollButtonsVisibility()
+        }
+    }
+
+    fun searchAnchorComponent(): JComponent = searchSessionButton
+
+    fun recentAnchorComponent(): JComponent = recentSessionsButton
+
+    fun updateSessions(
+        sessions: List<ClaudeSession>,
+        activeSessionId: String?,
+        summary: ClaudeSessionManager.AttentionSummary
+    ) {
+        currentSessions = sessions
+        currentActiveId = activeSessionId
+        currentSummary = summary
+        rebuildFromCache()
+    }
+
+    private fun rebuildFromCache() {
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val density = settings.headerDensity
+        applyDensityHeight(density)
+
+        val visibleSessions = when (activeFilter) {
+            SessionFilter.ALL -> currentSessions
+            SessionFilter.ATTENTION -> currentSessions.filter {
+                it.status.needsAttention || it.id == currentActiveId
+            }
+            SessionFilter.RUNNING -> currentSessions.filter {
+                it.status == SessionStatus.RUNNING || it.id == currentActiveId
+            }
+        }
+
+        pillsContainer.removeAll()
+        cardRefs.clear()
+        var activeCard: JComponent? = null
+
+        for ((index, session) in visibleSessions.withIndex()) {
+            if (index > 0) {
+                pillsContainer.add(Box.createHorizontalStrut(JBUI.scale(8)))
+            }
+            val isActive = session.id == currentActiveId
+            val card = SessionCard(
+                session = session,
+                isActive = isActive,
+                density = density,
+                showSubtitle = settings.showStatusSubtitle && density.twoLine,
+                showElapsed = settings.showElapsedTime
+            )
+            pillsContainer.add(card)
+            cardRefs.add(card)
+            if (isActive) {
+                activeCard = card
+            }
+        }
+
+        pillsContainer.add(Box.createHorizontalGlue())
+        pillsContainer.revalidate()
+        pillsContainer.repaint()
+
+        if (activeCard != null) {
+            val target = activeCard
+            SwingUtilities.invokeLater {
+                pillsContainer.scrollRectToVisible(target.bounds)
+                updateScrollButtonsVisibility()
+            }
+        } else {
+            SwingUtilities.invokeLater { updateScrollButtonsVisibility() }
+        }
+
+        updateFilterChip()
+        updateSummaryChips(currentSummary)
+        dashboardToggle.setChecked(settings.showDashboard)
+
+        if (currentSessions.size >= 2) {
+            switcherButton.updateText("${currentSessions.size}")
+            switcherButton.isVisible = true
+        } else {
+            switcherButton.isVisible = false
+        }
+
+        verticalDivider.isVisible = currentSessions.isNotEmpty()
+
+        if (currentSummary.runningCount > 0) {
+            if (!pulseTimer.isRunning) pulseTimer.start()
+        } else {
+            if (pulseTimer.isRunning) pulseTimer.stop()
+        }
+
+        if (currentSessions.isNotEmpty() && settings.showElapsedTime) {
+            if (!elapsedTimer.isRunning) elapsedTimer.start()
+        } else {
+            if (elapsedTimer.isRunning) elapsedTimer.stop()
+        }
+
+        revalidate()
+        repaint()
+    }
+
+    private fun updateFilterChip() {
+        if (activeFilter == SessionFilter.ALL) {
+            filterChip.isVisible = false
+        } else {
+            filterChip.setText("${activeFilter.label} ×")
+            filterChip.isVisible = true
+        }
+    }
+
+    private fun applyDensityHeight(density: HeaderDensity) {
+        val h = JBUI.scale(density.headerHeightPx)
+        if (preferredSize.height != h) {
+            preferredSize = Dimension(0, h)
+            minimumSize = Dimension(0, h)
+        }
+    }
+
+    private fun scrollBy(deltaPx: Int) {
+        val bar = scrollPane.horizontalScrollBar
+        bar.value = (bar.value + deltaPx).coerceIn(bar.minimum, bar.maximum)
+        updateScrollButtonsVisibility()
+    }
+
+    private fun updateScrollButtonsVisibility() {
+        val viewWidth = scrollPane.viewport.extentSize.width
+        val contentWidth = pillsContainer.preferredSize.width
+        val overflowing = contentWidth > viewWidth + 2
+        if (!overflowing) {
+            scrollLeftButton.isVisible = false
+            scrollRightButton.isVisible = false
+            return
+        }
+        val bar = scrollPane.horizontalScrollBar
+        scrollLeftButton.isVisible = bar.value > bar.minimum
+        scrollRightButton.isVisible = bar.value + bar.visibleAmount < bar.maximum - 2
+    }
+
+    private fun updateSummaryChips(summary: ClaudeSessionManager.AttentionSummary) {
+        if (summary.waitingCount > 0) {
+            waitingChip.setText("${summary.waitingCount} waiting")
+            waitingChip.isVisible = true
+        } else {
+            waitingChip.isVisible = false
+        }
+
+        if (summary.unreadCount > 0) {
+            unreadChip.setText("${summary.unreadCount} ready")
+            unreadChip.isVisible = true
+        } else {
+            unreadChip.isVisible = false
+        }
+
+        if (summary.runningCount > 0) {
+            runningChip.setText("${summary.runningCount} running")
+            runningChip.isVisible = true
+        } else {
+            runningChip.isVisible = false
+        }
+    }
+
+    private fun showSessionsPopup() {
+        val snapshot = currentSessions
+        if (snapshot.isEmpty()) return
+
+        val step = object : BaseListPopupStep<ClaudeSession>("Claude Sessions (${snapshot.size})", snapshot) {
+            override fun getTextFor(value: ClaudeSession): String {
+                val snap = value.stateMachine.snapshot()
+                val detail = snap.statusDetail?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+                val activeMarker = if (value.id == currentActiveId) " [active]" else ""
+                return "${value.displayTitle} — ${snap.status.displayName}$detail$activeMarker"
+            }
+
+            override fun getIconFor(value: ClaudeSession): Icon {
+                val snap = value.stateMachine.snapshot()
+                return StatusDotIcon(snap.status, snap.exitCode, sizePx = 14)
+            }
+
+            override fun onChosen(selectedValue: ClaudeSession, finalChoice: Boolean): PopupStep<*>? {
+                if (finalChoice) {
+                    onSelectSession(selectedValue.id)
+                }
+                return FINAL_CHOICE
+            }
+        }
+
+        JBPopupFactory.getInstance()
+            .createListPopup(step)
+            .showUnderneathOf(switcherButton)
+    }
+
+    /**
+     * Native IntelliJ ActionGroup popup for the `⋯` menu (Islands/New UI styling, icons, checkmarks).
+     */
+    private fun showNativeOptionsPopup() {
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val group = DefaultActionGroup()
+
+        group.add(Separator.create("View"))
+        group.add(simpleToggle("Show Top Dashboard", settings.showDashboard) {
+            onToggleDashboard()
+        })
+        group.add(simpleToggle("Show Status Subtitle", settings.showStatusSubtitle) { selected ->
+            settings.showStatusSubtitle = selected
+            ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+        })
+        group.add(simpleToggle("Show Elapsed Time", settings.showElapsedTime) { selected ->
+            settings.showElapsedTime = selected
+            ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+        })
+
+        val densityGroup = DefaultActionGroup("Header Density", true)
+        for (density in HeaderDensity.entries) {
+            densityGroup.add(simpleToggle(density.displayName, settings.headerDensity == density) {
+                settings.headerDensity = density
+                ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+            })
+        }
+        group.add(densityGroup)
+
+        val filterGroup = DefaultActionGroup("Filter Tabs", true)
+        for (filter in SessionFilter.entries) {
+            filterGroup.add(simpleToggle(filter.label, activeFilter == filter) {
+                activeFilter = filter
+                rebuildFromCache()
+            })
+        }
+        group.add(filterGroup)
+
+        val currentSize = settings.fontSizeOverride
+        val sizeSuffix = if (currentSize > 0) "${currentSize}pt" else "IDE Default"
+        group.add(Separator.create("Terminal Font ($sizeSuffix)"))
+        group.add(simpleAction("Decrease Font Size (A-)", AllIcons.General.Remove) {
+            val base = if (settings.fontSizeOverride > 0) settings.fontSizeOverride else 13
+            settings.fontSizeOverride = (base - 1).coerceAtLeast(ClaudeSessionsSettings.MIN_FONT_SIZE)
+            ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+        })
+        group.add(simpleAction("Increase Font Size (A+)", AllIcons.General.Add) {
+            val base = if (settings.fontSizeOverride > 0) settings.fontSizeOverride else 13
+            settings.fontSizeOverride = (base + 1).coerceAtMost(ClaudeSessionsSettings.MAX_FONT_SIZE)
+            ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+        })
+        if (settings.fontSizeOverride > 0) {
+            group.add(simpleAction("Reset to IDE Default", AllIcons.Actions.Undo) {
+                settings.fontSizeOverride = 0
+                ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+            })
+        }
+
+        val exitedCount = currentSessions.count { it.status == SessionStatus.EXITED }
+        val idleCount = currentSessions.count { it.status == SessionStatus.IDLE }
+        if (exitedCount > 0 || idleCount > 0) {
+            group.add(Separator.create("Cleanup"))
+            if (exitedCount > 0) {
+                group.add(simpleAction("Close Exited Sessions ($exitedCount)", AllIcons.Actions.Close) {
+                    onCloseExitedSessions()
+                })
+            }
+            if (idleCount > 0) {
+                group.add(simpleAction("Close Idle Sessions ($idleCount)", AllIcons.Actions.Close) {
+                    onCloseIdleSessions()
+                })
+            }
+        }
+
+        group.addSeparator()
+        group.add(simpleAction("Claude Sessions Settings...", AllIcons.General.Settings) {
+            openSettings()
+        })
+
+        val dataContext = DataManager.getInstance().getDataContext(moreButton)
+        JBPopupFactory.getInstance()
+            .createActionGroupPopup(
+                null,
+                group,
+                dataContext,
+                JBPopupFactory.ActionSelectionAid.SPEEDSEARCH,
+                true
+            )
+            .showUnderneathOf(moreButton)
+    }
+
+    private fun showNativeCardContextMenu(session: ClaudeSession, invoker: JComponent) {
+        val currentPin = ClaudeSessionManager.getInstance(project).pinModeFor(session)
+        val group = DefaultActionGroup()
+        group.add(simpleAction("Rename Session...", AllIcons.Actions.Edit) {
+            promptRename(session)
+        })
+        group.add(simpleAction("Restart Session", AllIcons.Actions.Restart) {
+            onRestartSession(session.id)
+        })
+        group.add(Separator.create("Auto-Open on Next Launch"))
+        group.add(simpleToggle("Pin for Next Launch (Once)", currentPin == PinMode.ONCE) { selected ->
+            if (selected) onPinSession(session.id, PinMode.ONCE) else onUnpinSession(session.id)
+        })
+        group.add(simpleToggle("Pin Permanently", currentPin == PinMode.PERMANENT) { selected ->
+            if (selected) onPinSession(session.id, PinMode.PERMANENT) else onUnpinSession(session.id)
+        })
+        if (currentPin != null) {
+            group.add(simpleAction("Unpin Session", AllIcons.General.Remove) {
+                onUnpinSession(session.id)
+            })
+        }
+        group.addSeparator()
+        group.add(simpleAction("New Session", AllIcons.General.Add) {
+            onNewSession()
+        })
+        group.add(simpleAction("Recent Sessions...", AllIcons.Vcs.History) {
+            onRecentSessions(recentSessionsButton)
+        })
+        group.add(simpleAction("Search Sessions...", AllIcons.Actions.Search) {
+            onSearchSessions(searchSessionButton)
+        })
+        group.add(simpleAction("Resume by ID...", AllIcons.Actions.Execute) {
+            onResumeSession()
+        })
+        group.addSeparator()
+        group.add(simpleAction("Close Session", AllIcons.Actions.Close) {
+            requestClose(session)
+        })
+        if (currentSessions.size > 1) {
+            group.add(simpleAction("Close Other Sessions", null) {
+                currentSessions
+                    .filter { it.id != session.id }
+                    .forEach { onCloseSession(it.id) }
+            })
+        }
+        if (currentSessions.any { it.status == SessionStatus.EXITED }) {
+            group.add(simpleAction("Close Exited Sessions", null) {
+                onCloseExitedSessions()
+            })
+        }
+
+        val dataContext = DataManager.getInstance().getDataContext(invoker)
+        JBPopupFactory.getInstance()
+            .createActionGroupPopup(
+                session.displayTitle,
+                group,
+                dataContext,
+                JBPopupFactory.ActionSelectionAid.SPEEDSEARCH,
+                true
+            )
+            .showUnderneathOf(invoker)
+    }
+
+    private fun simpleAction(text: String, icon: Icon?, onRun: () -> Unit): AnAction {
+        return object : DumbAwareAction(text, null, icon) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            override fun actionPerformed(e: AnActionEvent) = onRun()
+        }
+    }
+
+    private fun simpleToggle(text: String, initialState: Boolean, onToggle: (Boolean) -> Unit): ToggleAction {
+        return object : ToggleAction(text) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            override fun isSelected(e: AnActionEvent): Boolean = initialState
+            override fun setSelected(e: AnActionEvent, state: Boolean) = onToggle(state)
+        }
+    }
+
+    private fun openSettings() {
+        ShowSettingsUtil.getInstance()
+            .showSettingsDialog(project, ClaudeSessionsConfigurable::class.java)
+    }
+
+    private fun createHeaderIconButton(icon: Icon, tooltip: String, onClick: () -> Unit): JButton {
+        return JButton(icon).apply {
+            toolTipText = tooltip
+            isFocusPainted = false
+            isBorderPainted = false
+            isContentAreaFilled = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            preferredSize = Dimension(JBUI.scale(28), JBUI.scale(28))
+            addActionListener { onClick() }
+        }
+    }
+
+    override fun dispose() {
+        if (pulseTimer.isRunning) pulseTimer.stop()
+        if (elapsedTimer.isRunning) elapsedTimer.stop()
+        cardRefs.clear()
+    }
+
+    /**
+     * Pixel-precise session tab card built with `GridBagLayout` (3 columns: Dot | Text Stack | Actions)
+     * so paddings, vertical centering, and 2-line heights never clip or drift across HiDPI scales.
+     */
+    private inner class SessionCard(
+        private val session: ClaudeSession,
+        private val isActive: Boolean,
+        private val density: HeaderDensity,
+        private val showSubtitle: Boolean,
+        private val showElapsed: Boolean
+    ) : JPanel(GridBagLayout()) {
+
+        private var isHovered = false
+        private val snap = session.stateMachine.snapshot()
+        private val closeButton: CardActionIconButton
+        private val restartButton: CardActionIconButton?
+        private val subtitleLabel: JBLabel?
+
+        init {
+            isOpaque = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+
+            val padTop = when (density) {
+                HeaderDensity.COMPACT -> 5
+                HeaderDensity.COMFORTABLE -> 6
+                HeaderDensity.SPACIOUS -> 7
+            }
+            val padBottom = when (density) {
+                HeaderDensity.COMPACT -> 6
+                HeaderDensity.COMFORTABLE -> 8
+                HeaderDensity.SPACIOUS -> 9
+            }
+            val padLeft = when (density) {
+                HeaderDensity.COMPACT -> 10
+                HeaderDensity.COMFORTABLE -> 11
+                HeaderDensity.SPACIOUS -> 12
+            }
+            val padRight = 8
+            border = JBUI.Borders.empty(padTop, padLeft, padBottom, padRight)
+
+            val cardHeight = JBUI.scale(density.headerHeightPx - 12)
+            val minWidth = JBUI.scale(if (showSubtitle) 164 else 116)
+            val maxWidth = JBUI.scale(if (density == HeaderDensity.SPACIOUS) 256 else 228)
+            preferredSize = Dimension(JBUI.scale(if (showSubtitle) 186 else 132), cardHeight)
+            minimumSize = Dimension(minWidth, cardHeight)
+            maximumSize = Dimension(maxWidth, cardHeight)
+
+            val dotSize = when (density) {
+                HeaderDensity.COMPACT -> 14
+                HeaderDensity.COMFORTABLE -> 15
+                HeaderDensity.SPACIOUS -> 16
+            }
+            val dotComponent = object : JComponent() {
+                init {
+                    preferredSize = Dimension(dotSize, dotSize)
+                    minimumSize = Dimension(dotSize, dotSize)
+                    maximumSize = Dimension(dotSize, dotSize)
+                }
+
+                override fun paintComponent(g: Graphics) {
+                    val icon = StatusDotIcon(snap.status, snap.exitCode, pulsePhase, sizePx = dotSize)
+                    icon.paintIcon(this, g, 0, (height - icon.iconHeight) / 2)
+                }
+            }
+
+            val titleFontSize = when (density) {
+                HeaderDensity.COMPACT, HeaderDensity.COMFORTABLE -> UIUtil.FontSize.SMALL
+                HeaderDensity.SPACIOUS -> UIUtil.FontSize.NORMAL
+            }
+            val titleLabel = JBLabel(session.displayTitle).apply {
+                val baseFont = UIUtil.getLabelFont(titleFontSize)
+                font = if (isActive || snap.status.needsAttention) {
+                    baseFont.deriveFont(Font.BOLD)
+                } else {
+                    baseFont
+                }
+                foreground = if (snap.status == SessionStatus.EXITED) {
+                    UIUtil.getContextHelpForeground()
+                } else {
+                    UIUtil.getLabelForeground()
+                }
+            }
+
+            val pinMode = ClaudeSessionManager.getInstance(project).pinModeFor(session)
+            val titleRow = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+                isOpaque = false
+                add(titleLabel)
+                if (pinMode != null) {
+                    add(PinBadgeIcon(pinMode))
+                }
+            }
+
+            val textStack = JPanel(GridBagLayout()).apply {
+                isOpaque = false
+                val tc = GridBagConstraints().apply {
+                    gridx = 0
+                    gridy = 0
+                    weightx = 1.0
+                    fill = GridBagConstraints.HORIZONTAL
+                    anchor = GridBagConstraints.WEST
+                }
+                add(titleRow, tc)
+
+                if (showSubtitle) {
+                    val subFontSize = if (density == HeaderDensity.SPACIOUS) UIUtil.FontSize.SMALL else UIUtil.FontSize.MINI
+                    val sub = JBLabel(buildSubtitleText(System.currentTimeMillis())).apply {
+                        font = UIUtil.getLabelFont(subFontSize)
+                        foreground = when (snap.status) {
+                            SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
+                            SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_COLOR
+                            SessionStatus.RUNNING -> SessionStatusStyle.RUNNING_COLOR
+                            SessionStatus.EXITED -> if (snap.exitCode != null && snap.exitCode != 0) {
+                                SessionStatusStyle.EXITED_ERROR_COLOR
+                            } else {
+                                UIUtil.getContextHelpForeground()
+                            }
+                            SessionStatus.IDLE -> UIUtil.getContextHelpForeground()
+                        }
+                    }
+                    subtitleLabel = sub
+                    val sc = GridBagConstraints().apply {
+                        gridx = 0
+                        gridy = 1
+                        weightx = 1.0
+                        fill = GridBagConstraints.HORIZONTAL
+                        anchor = GridBagConstraints.WEST
+                        insets = JBUI.insetsTop(2)
+                    }
+                    add(sub, sc)
+                } else {
+                    subtitleLabel = null
+                }
+            }
+
+            val actionBtnSize = if (density == HeaderDensity.SPACIOUS) 20 else 18
+            restartButton = if (snap.status == SessionStatus.EXITED) {
+                CardActionIconButton(
+                    kind = CardActionIconButton.Kind.RESTART,
+                    sizePx = actionBtnSize,
+                    tooltip = "Restart session"
+                ) { onRestartSession(session.id) }
+            } else {
+                null
+            }
+
+            closeButton = CardActionIconButton(
+                kind = CardActionIconButton.Kind.CLOSE,
+                sizePx = actionBtnSize,
+                tooltip = "Close session"
+            ) { requestClose(session) }.apply {
+                isVisible = isActive
+            }
+
+            val actionsPanel = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(2), 0)).apply {
+                isOpaque = false
+                if (restartButton != null) add(restartButton)
+                add(closeButton)
+            }
+
+            // Column 0: Status Dot
+            add(
+                dotComponent,
+                GridBagConstraints().apply {
+                    gridx = 0
+                    gridy = 0
+                    weightx = 0.0
+                    anchor = GridBagConstraints.CENTER
+                    insets = JBUI.insetsRight(8)
+                }
+            )
+            // Column 1: Title + optional Subtitle
+            add(
+                textStack,
+                GridBagConstraints().apply {
+                    gridx = 1
+                    gridy = 0
+                    weightx = 1.0
+                    fill = GridBagConstraints.HORIZONTAL
+                    anchor = GridBagConstraints.CENTER
+                }
+            )
+            // Column 2: Action buttons
+            add(
+                actionsPanel,
+                GridBagConstraints().apply {
+                    gridx = 2
+                    gridy = 0
+                    weightx = 0.0
+                    anchor = GridBagConstraints.CENTER
+                    insets = JBUI.insetsLeft(6)
+                }
+            )
+
+            toolTipText = buildTooltip()
+
+            val mouseHandler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    isHovered = true
+                    closeButton.isVisible = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    val pt = SwingUtilities.convertPoint(e.component, e.point, this@SessionCard)
+                    if (!contains(pt)) {
+                        isHovered = false
+                        closeButton.isVisible = isActive
+                        repaint()
+                    }
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (e.isPopupTrigger) {
+                        showNativeCardContextMenu(session, this@SessionCard)
+                    } else if (SwingUtilities.isMiddleMouseButton(e)) {
+                        requestClose(session)
+                    } else if (SwingUtilities.isLeftMouseButton(e)) {
+                        if (e.clickCount == 2) {
+                            promptRename(session)
+                        } else {
+                            onSelectSession(session.id)
+                        }
+                    }
+                }
+
+                override fun mouseReleased(e: MouseEvent) {
+                    if (e.isPopupTrigger) {
+                        showNativeCardContextMenu(session, this@SessionCard)
+                    }
+                }
+            }
+
+            addMouseListener(mouseHandler)
+            textStack.addMouseListener(mouseHandler)
+            titleRow.addMouseListener(mouseHandler)
+            titleLabel.addMouseListener(mouseHandler)
+            dotComponent.addMouseListener(mouseHandler)
+            subtitleLabel?.addMouseListener(mouseHandler)
+        }
+
+        fun refreshElapsedSubtitle(nowEpochMs: Long) {
+            val label = subtitleLabel ?: return
+            label.text = buildSubtitleText(nowEpochMs)
+        }
+
+        private fun buildSubtitleText(nowEpochMs: Long): String {
+            val base = when (snap.status) {
+                SessionStatus.WAITING_FOR_ACTION ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() }?.let { "Waiting · $it" } ?: "Waiting for action"
+
+                SessionStatus.UNREAD_RESULT ->
+                    "Result ready · Click to read"
+
+                SessionStatus.RUNNING ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Running..."
+
+                SessionStatus.IDLE ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Idle"
+
+                SessionStatus.EXITED ->
+                    snap.statusDetail?.takeIf { it.isNotBlank() } ?: "Exited"
+            }
+
+            if (!showElapsed || snap.status == SessionStatus.EXITED) {
+                return base
+            }
+
+            val elapsed = SessionStatusStyle.formatElapsed(snap.stateEnteredEpochMs, nowEpochMs)
+            return "$base · $elapsed"
+        }
+
+        private fun buildTooltip(): String {
+            val detail = snap.statusDetail?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
+            val pinSuffix = when (ClaudeSessionManager.getInstance(project).pinModeFor(session)) {
+                PinMode.ONCE -> " · Pinned for next launch (once)"
+                PinMode.PERMANENT -> " · Pinned permanently"
+                null -> ""
+            }
+            return "${session.displayTitle} (${snap.status.displayName}$detail)$pinSuffix"
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val arc = JBUI.scale(10)
+
+                val bgColor = when {
+                    isActive -> SessionStatusStyle.PILL_SELECTED_BG
+                    isHovered -> SessionStatusStyle.PILL_HOVER_BG
+                    else -> SessionStatusStyle.PILL_IDLE_BG
+                }
+                g2.color = bgColor
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+
+                if (!isActive) {
+                    SessionStatusStyle.tintedBackgroundFor(snap.status)?.let { tint ->
+                        g2.color = tint
+                        g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                    }
+                }
+
+                val borderColor = when {
+                    snap.status == SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_BORDER_COLOR
+                    snap.status == SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_BORDER_COLOR
+                    isActive -> JBColor.border()
+                    else -> JBColor.border().let { Color(it.red, it.green, it.blue, 95) }
+                }
+                g2.color = borderColor
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+
+                // Crisp 3px bottom accent bar on the selected session card
+                if (isActive) {
+                    val accent = when (snap.status) {
+                        SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
+                        SessionStatus.UNREAD_RESULT -> SessionStatusStyle.UNREAD_COLOR
+                        else -> SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR
+                    }
+                    g2.color = accent
+                    val barInset = JBUI.scale(10)
+                    val barHeight = JBUI.scale(3)
+                    g2.fillRoundRect(
+                        barInset,
+                        height - barHeight - 1,
+                        (width - barInset * 2).coerceAtLeast(10),
+                        barHeight,
+                        3,
+                        3
+                    )
+                }
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    private fun promptRename(session: ClaudeSession) {
+        val current = session.customName ?: session.displayTitle
+        val updated = Messages.showInputDialog(
+            project,
+            "Enter a display name for this Claude session (leave blank to reset):",
+            "Rename Claude Session",
+            null,
+            current,
+            null
+        ) ?: return
+        onRenameSession(session.id, updated)
+    }
+
+    private fun requestClose(session: ClaudeSession) {
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        if (settings.confirmCloseRunning && session.status == SessionStatus.RUNNING) {
+            val confirm = Messages.showYesNoDialog(
+                project,
+                "\"${session.displayTitle}\" is currently running. Close and terminate it?",
+                "Close Running Claude Session",
+                "Close Session",
+                "Cancel",
+                Messages.getQuestionIcon()
+            )
+            if (confirm != Messages.YES) return
+        }
+        onCloseSession(session.id)
+    }
+
+    private class CardActionIconButton(
+        private val kind: Kind,
+        sizePx: Int,
+        tooltip: String,
+        private val onClick: () -> Unit
+    ) : JComponent() {
+
+        enum class Kind { CLOSE, RESTART }
+
+        private var hovered = false
+
+        init {
+            val sz = JBUI.scale(sizePx)
+            preferredSize = Dimension(sz, sz)
+            minimumSize = Dimension(sz, sz)
+            maximumSize = Dimension(sz, sz)
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            toolTipText = tooltip
+
+            addMouseListener(object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    hovered = false
+                    repaint()
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e)) {
+                        e.consume()
+                        onClick()
+                    }
+                }
+            })
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+
+                if (hovered) {
+                    g2.color = SessionStatusStyle.CLOSE_HOVER_BG
+                    val arc = JBUI.scale(6)
+                    g2.fillRoundRect(0, 0, width, height, arc, arc)
+                }
+
+                g2.color = if (hovered) UIUtil.getLabelForeground() else UIUtil.getContextHelpForeground()
+                g2.stroke = BasicStroke(1.75f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+
+                val cx = width / 2
+                val cy = height / 2
+                when (kind) {
+                    Kind.CLOSE -> {
+                        val r = JBUI.scale(4)
+                        g2.drawLine(cx - r, cy - r, cx + r, cy + r)
+                        g2.drawLine(cx + r, cy - r, cx - r, cy + r)
+                    }
+
+                    Kind.RESTART -> {
+                        val r = JBUI.scale(4)
+                        g2.drawArc(cx - r, cy - r, r * 2, r * 2, 45, 280)
+                        val ax = cx + r
+                        val ay = cy - r + 1
+                        g2.drawLine(ax, ay, ax - 3, ay)
+                        g2.drawLine(ax, ay, ax, ay + 3)
+                    }
+                }
+            } finally {
+                g2.dispose()
+            }
+        }
+    }
+
+    private class HeaderPillButton(
+        text: String,
+        icon: Icon,
+        private val isPrimary: Boolean,
+        tooltip: String,
+        private val onClick: (HeaderPillButton) -> Unit
+    ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(5), 0)) {
+
+        private var hovered = false
+        private val label = JBLabel(text, icon, JBLabel.CENTER).apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).let {
+                if (isPrimary) it.deriveFont(Font.BOLD) else it
+            }
+            foreground = if (isPrimary) Color.WHITE else UIUtil.getLabelForeground()
+        }
+
+        init {
+            isOpaque = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            border = JBUI.Borders.empty(5, 9, 5, 9)
+            toolTipText = tooltip
+            add(label)
+
+            val handler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    hovered = false
+                    repaint()
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e)) {
+                        onClick(this@HeaderPillButton)
+                    }
+                }
+            }
+            addMouseListener(handler)
+            label.addMouseListener(handler)
+        }
+
+        fun updateText(newText: String) {
+            label.text = newText
+            revalidate()
+            repaint()
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val arc = JBUI.scale(8)
+                g2.color = when {
+                    isPrimary && hovered -> SessionStatusStyle.PRIMARY_BUTTON_HOVER_BG
+                    isPrimary -> SessionStatusStyle.PRIMARY_BUTTON_BG
+                    hovered -> SessionStatusStyle.ACTION_BUTTON_HOVER_BG
+                    else -> SessionStatusStyle.ACTION_BUTTON_BG
+                }
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+
+                if (!isPrimary) {
+                    g2.color = SessionStatusStyle.OUTLINE_COLOR
+                    g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                }
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    private class StatusSummaryChip(
+        private val accentColor: Color,
+        tooltip: String,
+        private val onClick: () -> Unit
+    ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(5), 0)) {
+
+        private var hovered = false
+
+        private val dot = object : JComponent() {
+            init {
+                preferredSize = Dimension(8, 8)
+                minimumSize = Dimension(8, 8)
+                maximumSize = Dimension(8, 8)
+            }
+
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.color = accentColor
+                    g2.fillOval(0, 0, 8, 8)
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }
+
+        private val label = JBLabel().apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).deriveFont(Font.BOLD)
+            foreground = accentColor
+        }
+
+        init {
+            isOpaque = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            border = JBUI.Borders.empty(5, 8, 5, 8)
+            toolTipText = tooltip
+            add(dot)
+            add(label)
+
+            val handler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    hovered = false
+                    repaint()
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e)) {
+                        onClick()
+                    }
+                }
+            }
+            addMouseListener(handler)
+            label.addMouseListener(handler)
+            dot.addMouseListener(handler)
+        }
+
+        fun setText(text: String) {
+            label.text = text
+            revalidate()
+            repaint()
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val arc = JBUI.scale(10)
+                val bgAlpha = if (hovered) 46 else 28
+                g2.color = Color(accentColor.red, accentColor.green, accentColor.blue, bgAlpha)
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                g2.color = Color(accentColor.red, accentColor.green, accentColor.blue, 140)
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    /**
+     * Tactile, UX-friendly pill toggle switch (`Dashboard` label + 32x18 sliding track + thumb).
+     */
+    private class DashboardToggleSwitch(
+        labelText: String,
+        tooltip: String,
+        private val onToggle: () -> Unit
+    ) : JPanel(FlowLayout(FlowLayout.CENTER, JBUI.scale(6), 0)) {
+
+        private var checked = false
+        private var hovered = false
+
+        private val textLabel = JBLabel(labelText).apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+            foreground = UIUtil.getLabelForeground()
+        }
+
+        private val track = object : JComponent() {
+            init {
+                val w = JBUI.scale(32)
+                val h = JBUI.scale(18)
+                preferredSize = Dimension(w, h)
+                minimumSize = Dimension(w, h)
+                maximumSize = Dimension(w, h)
+            }
+
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    val w = width
+                    val h = height
+                    g2.color = when {
+                        checked && hovered -> SessionStatusStyle.PRIMARY_BUTTON_HOVER_BG
+                        checked -> SessionStatusStyle.PRIMARY_BUTTON_BG
+                        else -> SessionStatusStyle.TOGGLE_OFF_TRACK
+                    }
+                    g2.fillRoundRect(0, 0, w, h, h, h)
+
+                    val pad = JBUI.scale(2)
+                    val thumb = h - pad * 2
+                    val thumbX = if (checked) w - thumb - pad else pad
+                    g2.color = SessionStatusStyle.TOGGLE_THUMB
+                    g2.fillOval(thumbX, pad, thumb, thumb)
+                } finally {
+                    g2.dispose()
+                }
+            }
+        }
+
+        init {
+            isOpaque = false
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            border = JBUI.Borders.empty(4, 6, 4, 6)
+            toolTipText = tooltip
+            add(textLabel)
+            add(track)
+
+            val handler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    hovered = false
+                    repaint()
+                }
+
+                override fun mousePressed(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e)) {
+                        onToggle()
+                    }
+                }
+            }
+            addMouseListener(handler)
+            textLabel.addMouseListener(handler)
+            track.addMouseListener(handler)
+        }
+
+        fun setChecked(isChecked: Boolean) {
+            if (checked != isChecked) {
+                checked = isChecked
+                textLabel.font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).let {
+                    if (checked) it.deriveFont(Font.BOLD) else it
+                }
+                repaint()
+            }
+        }
+    }
+
+    /**
+     * Compact 14x14 vector pin badge indicating a One-Time (amber) or Permanent (blue) pin.
+     */
+    private class PinBadgeIcon(private val mode: PinMode) : JComponent() {
+        init {
+            val sz = JBUI.scale(14)
+            preferredSize = Dimension(sz, sz)
+            minimumSize = Dimension(sz, sz)
+            maximumSize = Dimension(sz, sz)
+            toolTipText = when (mode) {
+                PinMode.ONCE -> "Pinned for next launch (one-time)"
+                PinMode.PERMANENT -> "Pinned permanently (auto-opens on launch)"
+            }
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+                val color = when (mode) {
+                    PinMode.ONCE -> SessionStatusStyle.PIN_ONCE_COLOR
+                    PinMode.PERMANENT -> SessionStatusStyle.PIN_PERMANENT_COLOR
+                }
+                g2.color = color
+                val cx = width / 2
+                val headR = JBUI.scale(3)
+                val topY = JBUI.scale(2)
+                if (mode == PinMode.PERMANENT) {
+                    g2.fillOval(cx - headR, topY, headR * 2, headR * 2)
+                } else {
+                    g2.stroke = BasicStroke(1.5f)
+                    g2.drawOval(cx - headR, topY, headR * 2, headR * 2)
+                }
+                g2.stroke = BasicStroke(1.6f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                g2.drawLine(cx, topY + headR * 2, cx, height - JBUI.scale(2))
+            } finally {
+                g2.dispose()
+            }
+        }
+    }
+}

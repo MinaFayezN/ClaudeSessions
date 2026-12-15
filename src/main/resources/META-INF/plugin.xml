@@ -1,0 +1,126 @@
+<!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
+<idea-plugin>
+    <id>dev.mina.ClaudeSessions</id>
+    <name>Claude Sessions</name>
+    <vendor email="MinaFayezN@gmail.com" url="https://github.com/MinaFayezN/ClaudeSessions">dev.mina</vendor>
+
+    <description><![CDATA[
+        <p><b>Claude Sessions</b> is a lightweight, dedicated multi-session terminal for <b>Claude Code</b> inside <b>IntelliJ IDEA</b> and <b>Android Studio</b> (Linux, macOS, and Windows).</p>
+        <p>Run multiple parallel Claude Code sessions in your project with a clean, scannable top session header, collapsible live spend dashboard, embedded session search, recent sessions list, and session pinning — with full Light &amp; Dark IDE theme parity.</p>
+
+        <p>
+            <img src="https://raw.githubusercontent.com/MinaFayezN/ClaudeSessions/main/docs/images/dark-theme-preview.png" alt="Claude Sessions Dark Theme Preview" width="700" />
+        </p>
+
+        <h3>Supported IDEs &amp; Platforms</h3>
+        <ul>
+            <li><b>IntelliJ IDEA</b>: 2026.2+ (Community &amp; Ultimate)</li>
+            <li><b>Android Studio</b>: 2026.2+ (Rabbit 2 and newer)</li>
+            <li><b>Operating Systems</b>: Linux, macOS, and Windows (ConPTY + <code>.cmd</code>/<code>.exe</code> auto-detection)</li>
+        </ul>
+
+        <h3>Key Features</h3>
+        <ul>
+            <li><b>One-Click New &amp; Resume Sessions</b>: Click the <b>Claude Sessions</b> icon in the main toolbar (or <code>+ New</code> / <code>Resume</code> inside the panel) to launch a fresh Claude Code session or resume any session by ID (<code>--resume</code>).</li>
+            <li><b>Live Session Status Header</b>: Track every active session at a glance with clear, low-noise status indicators:
+                <ul>
+                    <li><b>Idle</b>: Ready at the prompt (result already read).</li>
+                    <li><b>Running</b>: Claude is actively thinking or executing tools.</li>
+                    <li><b>Waiting for Action</b>: Claude needs your permission or input — clears immediately when you approve or reply in the terminal.</li>
+                    <li><b>Result Ready (Unread)</b>: Claude finished while you were away — automatically clears to Idle the moment you switch to that session.</li>
+                    <li><b>Exited</b>: Process ended, with one-click Restart in place.</li>
+                </ul>
+            </li>
+            <li><b>Collapsible Spend &amp; Status Dashboard</b>: Toggle a 4-card top dashboard showing Active Sessions, Today's Spend &amp; Tokens, Monthly Spend &amp; Tokens (computed 100% locally from <code>~/.claude/projects</code>), and Next Attention Focus.</li>
+            <li><b>Embedded Session Search &amp; Recent History</b>: Search across all local Claude transcripts by keyword (zero external CLI dependencies) or browse Recent Sessions, and click <b>Resume</b> on any match.</li>
+            <li><b>One-Time &amp; Permanent Session Pinning</b>: Pin a running session to auto-open the next time you open the project (one-time pin automatically clears after reopening, or pin permanently).</li>
+            <li><b>Native Light &amp; Dark Theme Support</b>: Automatically adapts to any IntelliJ or Android Studio theme, with customizable header density, font size override, cursor shape, scrollback, and environment variables.</li>
+            <li><b>Privacy-First Local Hooks</b>: Uses an authenticated loopback HTTP server (<code>127.0.0.1</code>) and temporary <code>--settings</code> file — zero external network calls, zero modifications to your <code>~/.claude/settings.json</code> or project files.</li>
+        </ul>
+    ]]></description>
+
+    <change-notes><![CDATA[
+        <h3>1.0.0</h3>
+        <ul>
+            <li>Initial public release of Claude Sessions for IntelliJ IDEA and Android Studio (2026.2+) on Linux, macOS, and Windows.</li>
+            <li>Dedicated multi-session Claude Code PTY terminal tool window with live 2-line session cards, smooth horizontal scrolling, and instant switching while sessions run or wait.</li>
+            <li>Deterministic status tracking (Idle, Running, Waiting for Action, Unread Result, Exited) via authenticated local loopback HTTP hooks and PTY input observation.</li>
+            <li>Collapsible 4-KPI Spend &amp; Status Dashboard (Active Sessions, Today Spend, Month Spend, Next Focus) with a sleek header toggle switch.</li>
+            <li>100% embedded, zero-dependency full-text Session Search and Recent Sessions popover with one-click Resume.</li>
+            <li>One-time and permanent session pinning to auto-restore sessions on next project startup.</li>
+            <li>Full IntelliJ Light &amp; Dark theme parity, live terminal font-size override, cursor shape, scrollback, custom CLI path, extra arguments, and environment variables in Settings.</li>
+        </ul>
+    ]]></change-notes>
+
+    <idea-version since-build="262" />
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow
+            id="Claude Sessions"
+            anchor="bottom"
+            factoryClass="dev.mina.claudesessions.ui.ClaudeSessionsToolWindowFactory"
+            icon="/icons/claudeToolWindow.svg"
+            secondary="false" />
+
+        <projectConfigurable
+            parentId="tools"
+            instance="dev.mina.claudesessions.settings.ClaudeSessionsConfigurable"
+            id="dev.mina.claudesessions.settings"
+            displayName="Claude Sessions"
+            nonDefaultProject="true" />
+
+        <notificationGroup
+            id="Claude Sessions"
+            displayType="BALLOON" />
+    </extensions>
+
+    <actions>
+        <action
+            id="dev.mina.claudesessions.actions.NewClaudeSessionAction"
+            class="dev.mina.claudesessions.actions.NewClaudeSessionAction"
+            text="New Claude Session"
+            description="Open Claude Sessions and start a new Claude Code terminal session"
+            icon="/icons/claudeSessions.svg">
+            <add-to-group group-id="MainToolbarRight" anchor="first" />
+            <add-to-group group-id="ToolsMenu" anchor="last" />
+        </action>
+
+        <action
+            id="dev.mina.claudesessions.actions.ResumeClaudeSessionAction"
+            class="dev.mina.claudesessions.actions.ResumeClaudeSessionAction"
+            text="Resume Claude Session..."
+            description="Open Claude Sessions and resume an existing session by ID (--resume)"
+            icon="/icons/claudeSessions.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last" />
+        </action>
+
+        <action
+            id="dev.mina.claudesessions.actions.SearchClaudeSessionsAction"
+            class="dev.mina.claudesessions.actions.SearchClaudeSessionsAction"
+            text="Search Claude Sessions..."
+            description="Search local Claude sessions by keyword and resume any matching session"
+            icon="/icons/claudeSessions.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last" />
+        </action>
+
+        <action
+            id="dev.mina.claudesessions.actions.RecentClaudeSessionsAction"
+            class="dev.mina.claudesessions.actions.RecentClaudeSessionsAction"
+            text="Recent Claude Sessions..."
+            description="Show recently used Claude sessions and resume any of them"
+            icon="/icons/claudeSessions.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last" />
+        </action>
+
+        <action
+            id="dev.mina.claudesessions.actions.JumpToAttentionSessionAction"
+            class="dev.mina.claudesessions.actions.JumpToAttentionSessionAction"
+            text="Jump to Next Claude Session Needing Attention"
+            description="Focus the next Claude session that is waiting for action or has an unread result"
+            icon="/icons/claudeSessions.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last" />
+        </action>
+    </actions>
+</idea-plugin>

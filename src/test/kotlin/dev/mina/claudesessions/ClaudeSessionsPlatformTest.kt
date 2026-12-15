@@ -1,0 +1,421 @@
+/*
+ * Copyright (C) 2026 Mina Fayez
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+package dev.mina.claudesessions
+
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.wm.ToolWindow
+import com.intellij.terminal.JBTerminalWidget
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import dev.mina.claudesessions.hooks.HookCallbackServer
+import dev.mina.claudesessions.model.ClaudeHookEvent
+import dev.mina.claudesessions.model.ClaudeHookEventType
+import dev.mina.claudesessions.model.SessionStatus
+import dev.mina.claudesessions.session.ClaudeSession
+import dev.mina.claudesessions.session.ClaudeSessionManager
+import dev.mina.claudesessions.settings.ClaudeSessionsSettings
+import dev.mina.claudesessions.settings.HeaderDensity
+import dev.mina.claudesessions.settings.PinMode
+import dev.mina.claudesessions.settings.TerminalCursorOption
+import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
+import dev.mina.claudesessions.ui.ClaudeDashboardPanel
+import dev.mina.claudesessions.ui.ClaudeSessionsPanel
+import dev.mina.claudesessions.usage.ClaudeUsageScanner
+import io.mockk.every
+import io.mockk.mockk
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.time.YearMonth
+import javax.swing.JLabel
+import javax.swing.JPanel
+import javax.swing.SwingUtilities
+
+class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
+
+    override fun tearDown() {
+        try {
+            val manager = ClaudeSessionManager.getInstance(project)
+            manager.sessions.map { it.id }.forEach { manager.closeSession(it) }
+            ClaudeSessionsSettings.getInstance(project).loadState(ClaudeSessionsSettings.State())
+        } finally {
+            super.tearDown()
+        }
+    }
+
+    fun testServicesAndActionsAreRegistered() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        assertNotNull("ClaudeSessionManager service should be available", manager)
+        assertEquals(0, manager.sessions.size)
+        assertEquals(0, manager.attentionSummary().totalAttentionCount)
+
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        assertNotNull("ClaudeSessionsSettings service should be available", settings)
+        settings.extraArguments = "--model sonnet"
+        settings.headerDensity = HeaderDensity.SPACIOUS
+        settings.cursorShape = TerminalCursorOption.VERTICAL_BAR
+        settings.fontSizeOverride = 15
+        assertEquals("--model sonnet", ClaudeSessionsSettings.getInstance(project).extraArguments)
+        assertEquals(HeaderDensity.SPACIOUS, ClaudeSessionsSettings.getInstance(project).headerDensity)
+        assertEquals(TerminalCursorOption.VERTICAL_BAR, ClaudeSessionsSettings.getInstance(project).cursorShape)
+        assertEquals(15, ClaudeSessionsSettings.getInstance(project).fontSizeOverride)
+
+        val actionManager = ActionManager.getInstance()
+        assertNotNull(
+            "NewClaudeSessionAction must be registered",
+            actionManager.getAction("dev.mina.claudesessions.actions.NewClaudeSessionAction")
+        )
+        assertNotNull(
+            "ResumeClaudeSessionAction must be registered",
+            actionManager.getAction("dev.mina.claudesessions.actions.ResumeClaudeSessionAction")
+        )
+        assertNotNull(
+            "SearchClaudeSessionsAction must be registered",
+            actionManager.getAction("dev.mina.claudesessions.actions.SearchClaudeSessionsAction")
+        )
+        assertNotNull(
+            "RecentClaudeSessionsAction must be registered",
+            actionManager.getAction("dev.mina.claudesessions.actions.RecentClaudeSessionsAction")
+        )
+        assertNotNull(
+            "JumpToAttentionSessionAction must be registered",
+            actionManager.getAction("dev.mina.claudesessions.actions.JumpToAttentionSessionAction")
+        )
+    }
+
+    fun testSwitchingBetweenSessionsWorksEvenWhenOneIsWaitingAndAfterApproval() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        try {
+            val comp1 = JPanel().apply { add(JLabel("Terminal 1")) }
+            val comp2 = JPanel().apply { add(JLabel("Terminal 2")) }
+            val comp3 = JPanel().apply { add(JLabel("Terminal 3")) }
+
+            val s1 = ClaudeSession(project, "Session 1", id = "s1", testComponentOverride = comp1)
+            val s2 = ClaudeSession(project, "Session 2", id = "s2", testComponentOverride = comp2)
+            val s3 = ClaudeSession(project, "Session 3", id = "s3", testComponentOverride = comp3)
+
+            manager.registerTestSession(s1, select = true)
+            manager.registerTestSession(s2, select = false)
+            manager.registerTestSession(s3, select = false)
+
+            // Session 1 enters WAITING_FOR_ACTION
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("s1", 1, ClaudeHookEventType.PERMISSION_REQUEST, detail = "Bash")
+            )
+            assertEquals(SessionStatus.WAITING_FOR_ACTION, s1.status)
+            assertEquals(s1.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(comp1, panel.visibleComponentForTesting())
+            assertTrue(comp1.isVisible)
+            assertFalse(comp2.isVisible)
+            assertFalse(comp3.isVisible)
+
+            // Switching to Session 2 MUST switch visible content even while Session 1 is WAITING
+            manager.selectSession("s2")
+            assertEquals("s2", manager.activeSessionId)
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(comp2, panel.visibleComponentForTesting())
+            assertFalse(comp1.isVisible)
+            assertTrue(comp2.isVisible)
+            assertFalse(comp3.isVisible)
+
+            // Switching to Session 3 works cleanly as well
+            manager.selectSession("s3")
+            assertEquals(s3.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(comp3, panel.visibleComponentForTesting())
+            assertFalse(comp1.isVisible)
+            assertFalse(comp2.isVisible)
+            assertTrue(comp3.isVisible)
+
+            // Switch back to Session 1 and approve via terminal input -> status clears to RUNNING
+            manager.selectSession("s1")
+            assertEquals(s1.cardKey, panel.visibleCardKeyForTesting())
+            assertTrue(s1.stateMachine.onUserInput("y".toByteArray()))
+            assertEquals(SessionStatus.RUNNING, s1.status)
+            panel.refreshUi()
+
+            // Switch to Session 2 again after approving -> content switches cleanly
+            manager.selectSession("s2")
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(comp2, panel.visibleComponentForTesting())
+            assertTrue(comp2.isVisible)
+            assertFalse(comp1.isVisible)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testUnreadResultClearsOnFirstNavigationAndAttentionPrioritization() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        try {
+            val s1 = ClaudeSession(project, "Session 1", id = "a1", testComponentOverride = JPanel())
+            val s2 = ClaudeSession(project, "Session 2", id = "a2", testComponentOverride = JPanel())
+            val s3 = ClaudeSession(project, "Session 3", id = "a3", testComponentOverride = JPanel())
+
+            manager.registerTestSession(s1, select = false)
+            manager.registerTestSession(s2, select = false)
+            manager.registerTestSession(s3, select = true)
+
+            // s1 is WAITING, s2 finishes in background -> UNREAD_RESULT
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("a1", 1, ClaudeHookEventType.PERMISSION_REQUEST, detail = "Edit")
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("a2", 1, ClaudeHookEventType.USER_PROMPT_SUBMIT)
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("a2", 1, ClaudeHookEventType.STOP)
+            )
+
+            assertEquals(SessionStatus.WAITING_FOR_ACTION, s1.status)
+            assertEquals(SessionStatus.UNREAD_RESULT, s2.status)
+            assertEquals(SessionStatus.IDLE, s3.status)
+
+            val summary = manager.attentionSummary()
+            assertEquals(1, summary.waitingCount)
+            assertEquals(1, summary.unreadCount)
+            assertEquals(2, summary.totalAttentionCount)
+            assertEquals(SessionStatus.WAITING_FOR_ACTION, summary.highestPriorityStatus)
+
+            // Attention jump prioritizes WAITING over UNREAD
+            assertEquals("a1", manager.nextAttentionSession()?.id)
+            assertEquals("a2", manager.nextSessionWithStatus(SessionStatus.UNREAD_RESULT)?.id)
+
+            // Navigating to s2 clears UNREAD_RESULT -> IDLE immediately
+            manager.selectSession("a2")
+            assertEquals(SessionStatus.IDLE, s2.status)
+            assertEquals(0, manager.attentionSummary().unreadCount)
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testClosingSessionsUnmountsCardsAndFallsBackToEmptyState() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        try {
+            val s1 = ClaudeSession(project, "Session 1", id = "c1", testComponentOverride = JPanel())
+            val s2 = ClaudeSession(project, "Session 2", id = "c2", testComponentOverride = JPanel())
+
+            manager.registerTestSession(s1, select = true)
+            manager.registerTestSession(s2, select = false)
+            assertTrue(panel.mountedCardKeysForTesting().contains(s1.cardKey))
+            assertTrue(panel.mountedCardKeysForTesting().contains(s2.cardKey))
+
+            manager.closeSession("c1")
+            assertFalse(panel.mountedCardKeysForTesting().contains(s1.cardKey))
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+
+            manager.closeSession("c2")
+            assertEquals(ClaudeSessionsPanel.EMPTY_CARD_KEY, panel.visibleCardKeyForTesting())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testSwitchingBetweenRealJBTerminalWidgetsWorksEvenIfToolWindowIconFails() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        val failingToolWindow = mockk<ToolWindow>(relaxed = true)
+        every { failingToolWindow.isDisposed } returns false
+        every { failingToolWindow.setIcon(any()) } throws IllegalStateException("Simulated UI icon failure")
+
+        val panel = ClaudeSessionsPanel(project, toolWindow = failingToolWindow)
+        panel.setSize(900, 500)
+        panel.doLayout()
+
+        val w1 = JBTerminalWidget(project, ClaudeTerminalSettingsProvider(settings), panel)
+        val w2 = JBTerminalWidget(project, ClaudeTerminalSettingsProvider(settings), panel)
+        try {
+            val s1 = ClaudeSession(project, "Session 1", id = "real1", testComponentOverride = w1.component)
+            val s2 = ClaudeSession(project, "Session 2", id = "real2", testComponentOverride = w2.component)
+
+            manager.registerTestSession(s1, select = true)
+            manager.registerTestSession(s2, select = false)
+
+            // Trigger WAITING on s1 and RUNNING on s2 (both trigger tool window icon updates)
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("real1", 1, ClaudeHookEventType.PERMISSION_REQUEST, detail = "Bash")
+            )
+            manager.dispatchHookEventForTesting(
+                ClaudeHookEvent("real2", 1, ClaudeHookEventType.USER_PROMPT_SUBMIT)
+            )
+
+            assertEquals(s1.cardKey, panel.visibleCardKeyForTesting())
+            assertTrue(w1.isVisible)
+            assertFalse(w2.isVisible)
+
+            // Switch to s2 -> real JBTerminalWidget w2 becomes visible and w1 is hidden
+            manager.selectSession("real2")
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(w2.component, panel.visibleComponentForTesting())
+            assertFalse(w1.isVisible)
+            assertTrue(w2.isVisible)
+
+            // Switch back to s1 -> w1 becomes visible and w2 is hidden
+            manager.selectSession("real1")
+            assertEquals(s1.cardKey, panel.visibleCardKeyForTesting())
+            assertSame(w1.component, panel.visibleComponentForTesting())
+            assertTrue(w1.isVisible)
+            assertFalse(w2.isVisible)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testDashboardTogglePersistsAndUpdatesVisibility() {
+        val settings = ClaudeSessionsSettings.getInstance(project)
+        settings.showDashboard = false
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        try {
+            assertFalse(panel.isDashboardVisibleForTesting())
+            panel.toggleDashboard()
+            assertTrue(panel.isDashboardVisibleForTesting())
+            assertTrue(settings.showDashboard)
+
+            panel.setDashboardVisible(false)
+            assertFalse(panel.isDashboardVisibleForTesting())
+            assertFalse(settings.showDashboard)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testEndToEndLoopbackHookServerDrivesSessionManagerAndPanel() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        val server = HookCallbackServer { event ->
+            SwingUtilities.invokeLater {
+                manager.dispatchHookEventForTesting(event)
+            }
+        }
+        try {
+            val s1 = ClaudeSession(project, "API Work", id = "e2e-1", testComponentOverride = JPanel())
+            val s2 = ClaudeSession(project, "Docs Work", id = "e2e-2", testComponentOverride = JPanel())
+            manager.registerTestSession(s1, select = true)
+            manager.registerTestSession(s2, select = false)
+
+            val settingsPath = server.createHookSettingsFile("e2e-1", generation = 1)
+            val json = Files.readString(settingsPath)
+            val token = Regex(""""Authorization":\s*"Bearer ([0-9a-f]+)"""").find(json)!!.groupValues[1]
+
+            fun postHook(sessionId: String, eventParam: String, body: String): Int {
+                val url = URI("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}?session=$sessionId&gen=1&event=$eventParam").toURL()
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                return code
+            }
+
+            // 1. Background session receives UserPromptSubmit then Stop -> UNREAD_RESULT
+            assertEquals(200, postHook("e2e-2", "UserPromptSubmit", """{"hook_event_name":"UserPromptSubmit"}"""))
+            assertEquals(200, postHook("e2e-2", "Stop", """{"hook_event_name":"Stop"}"""))
+            // 2. Active session requests permission -> WAITING_FOR_ACTION
+            assertEquals(200, postHook("e2e-1", "PermissionRequest", """{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"""))
+
+            // Flush EDT queue (runs on EDT in BasePlatformTestCase, so dispatch pending events via UIUtil)
+            com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+            assertEquals(SessionStatus.WAITING_FOR_ACTION, s1.status)
+            assertEquals(SessionStatus.UNREAD_RESULT, s2.status)
+            assertEquals(2, manager.attentionSummary().totalAttentionCount)
+
+            // 3. Approve s1 via terminal input -> RUNNING, then switch to s2 -> s2 clears to IDLE
+            assertTrue(s1.stateMachine.onUserInput("y".toByteArray()))
+            assertEquals(SessionStatus.RUNNING, s1.status)
+
+            manager.selectSession("e2e-2")
+            assertEquals(SessionStatus.IDLE, s2.status)
+            assertEquals(s2.cardKey, panel.visibleCardKeyForTesting())
+        } finally {
+            server.dispose()
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun testBulkCloseAndPinLifecycle() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val settings = ClaudeSessionsSettings.getInstance(project)
+
+        val sIdle = ClaudeSession(project, "Idle", id = "bulk-idle", testComponentOverride = JPanel())
+        val sRun = ClaudeSession(project, "Running", id = "bulk-run", testComponentOverride = JPanel())
+        val sExit = ClaudeSession(project, "Exited", id = "bulk-exit", testComponentOverride = JPanel())
+
+        manager.registerTestSession(sIdle, select = true)
+        manager.registerTestSession(sRun, select = false)
+        manager.registerTestSession(sExit, select = false)
+
+        manager.dispatchHookEventForTesting(
+            ClaudeHookEvent("bulk-run", 1, ClaudeHookEventType.USER_PROMPT_SUBMIT)
+        )
+        sExit.stateMachine.onProcessExited(0)
+
+        // Pin running session once, then permanently, then unpin
+        manager.pinSession("bulk-run", PinMode.ONCE)
+        assertEquals(PinMode.ONCE, settings.pinModeFor(sRun.claudeConversationId))
+        manager.pinSession("bulk-run", PinMode.PERMANENT)
+        assertEquals(PinMode.PERMANENT, settings.pinModeFor(sRun.claudeConversationId))
+        manager.unpinSession("bulk-run")
+        assertNull(settings.pinModeFor(sRun.claudeConversationId))
+
+        // Bulk close exited leaves idle + running
+        manager.closeExitedSessions()
+        assertEquals(listOf("bulk-idle", "bulk-run"), manager.sessions.map { it.id })
+
+        // Bulk close idle leaves only running
+        manager.closeIdleSessions()
+        assertEquals(listOf("bulk-run"), manager.sessions.map { it.id })
+        assertEquals("bulk-run", manager.activeSessionId)
+    }
+
+    fun testDashboardPanelRendersUsageSnapshotWithoutError() {
+        val dashboard = ClaudeDashboardPanel(
+            onJumpToSession = {},
+            onHideDashboard = {}
+        )
+        try {
+            val s1 = ClaudeSession(project, "Active", id = "dash-1", testComponentOverride = JPanel())
+            dashboard.updateState(
+                sessions = listOf(s1),
+                summary = ClaudeSessionManager.AttentionSummary(
+                    waitingCount = 0,
+                    unreadCount = 0,
+                    runningCount = 1,
+                    exitedCount = 0,
+                    highestPriorityStatus = SessionStatus.RUNNING
+                ),
+                nextAttention = null
+            )
+            dashboard.applyUsageSnapshot(
+                ClaudeUsageScanner.UsageSnapshot(
+                    todayCostUsd = 1.42,
+                    todayTokens = 125_000L,
+                    todaySessions = 2,
+                    monthCostUsd = 18.75,
+                    monthTokens = 1_850_000L,
+                    monthSessions = 14,
+                    yearMonth = YearMonth.of(2026, 12),
+                    scannedAtEpochMs = 1_797_336_000_000L,
+                    dataAvailable = true
+                )
+            )
+            assertTrue(dashboard.componentCount > 0)
+        } finally {
+            Disposer.dispose(dashboard)
+        }
+    }
+}

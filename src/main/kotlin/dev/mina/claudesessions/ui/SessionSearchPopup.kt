@@ -1,0 +1,472 @@
+/*
+ * Copyright (C) 2026 Mina Fayez
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+package dev.mina.claudesessions.ui
+
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.popup.JBPopup
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.JBPopupListener
+import com.intellij.openapi.ui.popup.LightweightWindowEvent
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.ui.JBColor
+import com.intellij.ui.SearchTextField
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import dev.mina.claudesessions.search.ClaudeSessionSearchEngine
+import java.awt.BorderLayout
+import java.awt.Color
+import java.awt.Component
+import java.awt.Cursor
+import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.RenderingHints
+import java.awt.event.KeyAdapter
+import java.awt.event.KeyEvent
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
+import javax.swing.BorderFactory
+import javax.swing.Box
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.ScrollPaneConstants
+import javax.swing.SwingUtilities
+import javax.swing.Timer
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
+
+/**
+ * Interactive IntelliJ native popup for searching local Claude Code sessions (live & archived),
+ * showing each matching session's title, highlighted keyword match snippet, branch, date, and
+ * a one-click Resume button.
+ */
+object SessionSearchPopup {
+
+    private val logger = Logger.getInstance(SessionSearchPopup::class.java)
+
+    fun show(
+        project: Project,
+        anchor: JComponent?,
+        recentMode: Boolean = false,
+        onResumeHit: (ClaudeSessionSearchEngine.SearchHit) -> Unit
+    ) {
+        val content = SearchPopupContent(project, recentMode, onResumeHit)
+        val title = if (recentMode) "Recent Claude Sessions" else "Search Claude Sessions"
+        val popup: JBPopup = JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(content, content.searchField.textEditor)
+            .setTitle(title)
+            .setFocusable(true)
+            .setRequestFocus(true)
+            .setResizable(true)
+            .setMovable(true)
+            .setCancelOnClickOutside(true)
+            .setCancelOnOtherWindowOpen(true)
+            .setMinSize(Dimension(JBUI.scale(560), JBUI.scale(340)))
+            .createPopup()
+
+        content.bindPopup(popup)
+
+        if (anchor != null && anchor.isShowing) {
+            popup.showUnderneathOf(anchor)
+        } else {
+            popup.showCenteredInCurrentWindow(project)
+        }
+
+        content.triggerSearchNow()
+    }
+
+    private class SearchPopupContent(
+        private val project: Project,
+        private val recentMode: Boolean,
+        private val onResumeHit: (ClaudeSessionSearchEngine.SearchHit) -> Unit
+    ) : JPanel(BorderLayout()) {
+
+        val searchField = SearchTextField(false).apply {
+            textEditor.emptyText.text = if (recentMode) {
+                "Filter recent sessions by keyword..."
+            } else {
+                "Search sessions by keyword, phrase, or leave empty for recent..."
+            }
+        }
+
+        private val scopeCombo = ComboBox(ClaudeSessionSearchEngine.SearchScope.entries.toTypedArray()).apply {
+            selectedItem = ClaudeSessionSearchEngine.SearchScope.CURRENT_PROJECT
+        }
+
+        private val timeCombo = ComboBox(ClaudeSessionSearchEngine.TimeRange.entries.toTypedArray()).apply {
+            selectedItem = ClaudeSessionSearchEngine.TimeRange.ANY
+        }
+
+        private val statusLabel = JBLabel("Searching...").apply {
+            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+            foreground = UIUtil.getContextHelpForeground()
+        }
+
+        private val resultsContainer = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            border = JBUI.Borders.empty(8, 10, 10, 10)
+        }
+
+        private val scrollPane = JBScrollPane(
+            resultsContainer,
+            ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+            ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        ).apply {
+            border = JBUI.Borders.empty()
+            viewport.background = UIUtil.getPanelBackground()
+            verticalScrollBar.unitIncrement = 20
+        }
+
+        private val searchGeneration = AtomicInteger(0)
+        private var currentHits: List<ClaudeSessionSearchEngine.SearchHit> = emptyList()
+        private var popupRef: JBPopup? = null
+
+        private val debounceTimer = Timer(180) {
+            triggerSearchNow()
+        }.apply { isRepeats = false }
+
+        init {
+            preferredSize = Dimension(JBUI.scale(680), JBUI.scale(440))
+            background = UIUtil.getPanelBackground()
+
+            scopeCombo.setRenderer { _, value, _, isSelected, _ ->
+                JBLabel(value?.displayName ?: "").apply {
+                    isOpaque = true
+                    border = JBUI.Borders.empty(3, 6)
+                    background = if (isSelected) UIUtil.getListSelectionBackground(true) else UIUtil.getListBackground()
+                    foreground = if (isSelected) UIUtil.getListSelectionForeground(true) else UIUtil.getListForeground()
+                }
+            }
+            timeCombo.setRenderer { _, value, _, isSelected, _ ->
+                JBLabel(value?.displayName ?: "").apply {
+                    isOpaque = true
+                    border = JBUI.Borders.empty(3, 6)
+                    background = if (isSelected) UIUtil.getListSelectionBackground(true) else UIUtil.getListBackground()
+                    foreground = if (isSelected) UIUtil.getListSelectionForeground(true) else UIUtil.getListForeground()
+                }
+            }
+
+            val topPanel = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+                isOpaque = true
+                background = SessionStatusStyle.HEADER_SURFACE_BG
+                border = BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
+                    JBUI.Borders.empty(10, 12, 10, 12)
+                )
+
+                val filtersRow = JPanel(BorderLayout()).apply {
+                    isOpaque = false
+                    val leftFilters = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+                        isOpaque = false
+                        add(JBLabel("Scope:").apply {
+                            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                            foreground = UIUtil.getContextHelpForeground()
+                        })
+                        add(scopeCombo)
+                        add(Box.createHorizontalStrut(JBUI.scale(4)))
+                        add(JBLabel("Time:").apply {
+                            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                            foreground = UIUtil.getContextHelpForeground()
+                        })
+                        add(timeCombo)
+                    }
+                    add(leftFilters, BorderLayout.WEST)
+                    add(statusLabel, BorderLayout.EAST)
+                }
+
+                add(searchField, BorderLayout.NORTH)
+                add(filtersRow, BorderLayout.SOUTH)
+            }
+
+            add(topPanel, BorderLayout.NORTH)
+            add(scrollPane, BorderLayout.CENTER)
+
+            searchField.addDocumentListener(object : DocumentListener {
+                override fun insertUpdate(e: DocumentEvent?) = scheduleDebouncedSearch()
+                override fun removeUpdate(e: DocumentEvent?) = scheduleDebouncedSearch()
+                override fun changedUpdate(e: DocumentEvent?) = scheduleDebouncedSearch()
+            })
+
+            searchField.textEditor.addKeyListener(object : KeyAdapter() {
+                override fun keyPressed(e: KeyEvent) {
+                    if (e.keyCode == KeyEvent.VK_ENTER && currentHits.isNotEmpty()) {
+                        resumeAndClose(currentHits.first())
+                    }
+                }
+            })
+
+            scopeCombo.addActionListener { triggerSearchNow() }
+            timeCombo.addActionListener { triggerSearchNow() }
+        }
+
+        fun bindPopup(popup: JBPopup) {
+            popupRef = popup
+            popup.addListener(object : JBPopupListener {
+                override fun onClosed(event: LightweightWindowEvent) {
+                    debounceTimer.stop()
+                    searchGeneration.incrementAndGet()
+                    popupRef = null
+                }
+            })
+        }
+
+        private fun scheduleDebouncedSearch() {
+            debounceTimer.restart()
+        }
+
+        fun triggerSearchNow() {
+            debounceTimer.stop()
+            val gen = searchGeneration.incrementAndGet()
+            val queryText = searchField.text.trim()
+            val scope = (scopeCombo.selectedItem as? ClaudeSessionSearchEngine.SearchScope)
+                ?: ClaudeSessionSearchEngine.SearchScope.CURRENT_PROJECT
+            val timeRange = (timeCombo.selectedItem as? ClaudeSessionSearchEngine.TimeRange)
+                ?: ClaudeSessionSearchEngine.TimeRange.ANY
+
+            statusLabel.text = "Searching..."
+
+            val query = ClaudeSessionSearchEngine.SearchQuery(
+                text = queryText,
+                scope = scope,
+                timeRange = timeRange,
+                projectBasePath = project.basePath,
+                limit = 30
+            )
+
+            CompletableFuture.supplyAsync({
+                ClaudeSessionSearchEngine.search(query)
+            }, AppExecutorUtil.getAppExecutorService()).whenComplete { hits, error ->
+                if (error != null) {
+                    logger.warn("Error searching Claude sessions", error)
+                }
+                if (searchGeneration.get() != gen) return@whenComplete
+                val safeHits = hits ?: emptyList()
+                SwingUtilities.invokeLater {
+                    val activePopup = popupRef
+                    if (searchGeneration.get() == gen && !project.isDisposed && (activePopup == null || !activePopup.isDisposed)) {
+                        renderHits(safeHits, queryText)
+                    }
+                }
+            }
+        }
+
+        private fun renderHits(hits: List<ClaudeSessionSearchEngine.SearchHit>, queryText: String) {
+            currentHits = hits
+            resultsContainer.removeAll()
+
+            statusLabel.text = when {
+                hits.isEmpty() -> "No matching sessions"
+                queryText.isEmpty() -> "${hits.size} recent ${if (hits.size == 1) "session" else "sessions"}"
+                else -> "${hits.size} matching ${if (hits.size == 1) "session" else "sessions"}"
+            }
+
+            if (hits.isEmpty()) {
+                val emptyStack = JPanel().apply {
+                    layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                    isOpaque = false
+                    border = JBUI.Borders.empty(24, 12)
+                    alignmentX = Component.CENTER_ALIGNMENT
+
+                    val msg = JBLabel(
+                        if (queryText.isEmpty()) {
+                            "No local Claude sessions found for this scope."
+                        } else {
+                            "No sessions matched \"$queryText\" in this scope."
+                        }
+                    ).apply {
+                        foreground = UIUtil.getContextHelpForeground()
+                        alignmentX = Component.CENTER_ALIGNMENT
+                    }
+                    add(msg)
+
+                    if (scopeCombo.selectedItem == ClaudeSessionSearchEngine.SearchScope.CURRENT_PROJECT) {
+                        add(Box.createVerticalStrut(JBUI.scale(10)))
+                        add(JButton("Search Across All Projects").apply {
+                            alignmentX = Component.CENTER_ALIGNMENT
+                            addActionListener {
+                                scopeCombo.selectedItem = ClaudeSessionSearchEngine.SearchScope.ALL_PROJECTS
+                            }
+                        })
+                    }
+                }
+                resultsContainer.add(emptyStack)
+            } else {
+                for ((idx, hit) in hits.withIndex()) {
+                    if (idx > 0) {
+                        resultsContainer.add(Box.createVerticalStrut(JBUI.scale(6)))
+                    }
+                    resultsContainer.add(SearchResultCard(hit) { resumeAndClose(hit) })
+                }
+            }
+
+            resultsContainer.add(Box.createVerticalGlue())
+            resultsContainer.revalidate()
+            resultsContainer.repaint()
+            SwingUtilities.invokeLater {
+                scrollPane.verticalScrollBar.value = 0
+            }
+        }
+
+        private fun resumeAndClose(hit: ClaudeSessionSearchEngine.SearchHit) {
+            popupRef?.cancel()
+            onResumeHit(hit)
+        }
+    }
+
+    private class SearchResultCard(
+        private val hit: ClaudeSessionSearchEngine.SearchHit,
+        private val onResume: () -> Unit
+    ) : JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(4))) {
+
+        private var hovered = false
+
+        init {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+            border = JBUI.Borders.empty(9, 12, 9, 12)
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+
+            val titleLabel = JBLabel(hit.title).apply {
+                font = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL).deriveFont(Font.BOLD)
+                foreground = UIUtil.getLabelForeground()
+            }
+
+            val dateLabel = JBLabel(hit.formattedDate()).apply {
+                font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
+                foreground = UIUtil.getContextHelpForeground()
+            }
+
+            val topRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+                isOpaque = false
+                add(titleLabel, BorderLayout.CENTER)
+                add(dateLabel, BorderLayout.EAST)
+            }
+
+            val resumeButton = JButton("Resume", AllIcons.Vcs.History).apply {
+                isFocusPainted = false
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).deriveFont(Font.BOLD)
+                margin = JBUI.insets(3, 10)
+                toolTipText = "Resume session ${hit.sessionId.take(12)} (--resume)"
+                addActionListener { onResume() }
+            }
+
+            val centerStack = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                isOpaque = false
+                topRow.alignmentX = Component.LEFT_ALIGNMENT
+                add(topRow)
+
+                val snippet = hit.matchedSnippet
+                if (!snippet.isNullOrBlank()) {
+                    add(Box.createVerticalStrut(JBUI.scale(4)))
+                    val snippetLabel = JBLabel(formatHighlightedSnippetHtml(snippet, hit.matchedTerm)).apply {
+                        font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                        foreground = UIUtil.getLabelForeground()
+                        alignmentX = Component.LEFT_ALIGNMENT
+                    }
+                    add(snippetLabel)
+                }
+
+                add(Box.createVerticalStrut(JBUI.scale(6)))
+                val metaParts = buildList {
+                    if (hit.matchCount > 0) add("${hit.matchCount} ${if (hit.matchCount == 1) "hit" else "hits"}")
+                    hit.gitBranch?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    add("id:${hit.sessionId.take(8)}")
+                    if (hit.isArchived) add("archived")
+                    hit.cwd?.takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+                val metaLabel = JBLabel(metaParts.joinToString("  ·  ")).apply {
+                    font = Font(Font.MONOSPACED, Font.PLAIN, JBUI.scaleFontSize(11f))
+                    foreground = UIUtil.getContextHelpForeground()
+                }
+                val footerRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+                    isOpaque = false
+                    alignmentX = Component.LEFT_ALIGNMENT
+                    add(metaLabel, BorderLayout.CENTER)
+                    add(resumeButton, BorderLayout.EAST)
+                }
+                add(footerRow)
+            }
+
+            add(centerStack, BorderLayout.CENTER)
+
+            val mouseHandler = object : MouseAdapter() {
+                override fun mouseEntered(e: MouseEvent) {
+                    hovered = true
+                    repaint()
+                }
+
+                override fun mouseExited(e: MouseEvent) {
+                    val pt = SwingUtilities.convertPoint(e.component, e.point, this@SearchResultCard)
+                    if (!contains(pt)) {
+                        hovered = false
+                        repaint()
+                    }
+                }
+
+                override fun mouseClicked(e: MouseEvent) {
+                    if (SwingUtilities.isLeftMouseButton(e) && e.clickCount == 2) {
+                        onResume()
+                    }
+                }
+            }
+            addMouseListener(mouseHandler)
+            titleLabel.addMouseListener(mouseHandler)
+        }
+
+        override fun getMaximumSize(): Dimension {
+            val pref = preferredSize
+            return Dimension(Int.MAX_VALUE, pref.height)
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val arc = JBUI.scale(8)
+                g2.color = if (hovered) SessionStatusStyle.PILL_HOVER_BG else SessionStatusStyle.PILL_IDLE_BG
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                g2.color = if (hovered) SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR else JBColor.border()
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    internal fun formatHighlightedSnippetHtml(snippet: String, matchedTerm: String?): String {
+        val escaped = StringUtil.escapeXmlEntities(snippet)
+        if (matchedTerm.isNullOrBlank()) {
+            return "<html>$escaped</html>"
+        }
+        val accent = SessionStatusStyle.RUNNING_COLOR
+        val accentHex = "#%02X%02X%02X".format(accent.red, accent.green, accent.blue)
+        val escapedTerm = StringUtil.escapeXmlEntities(matchedTerm)
+        val regex = Regex(Regex.escape(escapedTerm), RegexOption.IGNORE_CASE)
+        val highlighted = regex.replace(escaped) { mr ->
+            "<b style='color:$accentHex;'>${mr.value}</b>"
+        }
+        return "<html>$highlighted</html>"
+    }
+}

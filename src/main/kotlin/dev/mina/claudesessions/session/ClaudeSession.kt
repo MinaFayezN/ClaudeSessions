@@ -1,0 +1,291 @@
+/*
+ * Copyright (C) 2026 Mina Fayez
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+package dev.mina.claudesessions.session
+
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.SystemInfo
+import com.intellij.terminal.JBTerminalWidget
+import com.intellij.util.EnvironmentUtil
+import com.pty4j.PtyProcess
+import com.pty4j.PtyProcessBuilder
+import dev.mina.claudesessions.hooks.HookCallbackServer
+import dev.mina.claudesessions.model.SessionStateMachine
+import dev.mina.claudesessions.model.SessionStatus
+import dev.mina.claudesessions.settings.ClaudeSessionsSettings
+import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
+import dev.mina.claudesessions.terminal.SessionTtyConnector
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
+import java.nio.file.Path
+import java.util.UUID
+import javax.swing.JComponent
+
+/**
+ * Owns a single embedded Claude Code PTY terminal widget, its underlying OS process,
+ * its session-scoped hook settings file, and its [SessionStateMachine].
+ */
+class ClaudeSession(
+    private val project: Project,
+    val defaultName: String,
+    val id: String = UUID.randomUUID().toString(),
+    val resumeTargetId: String? = null,
+    private val testComponentOverride: JComponent? = null
+) : Disposable {
+
+    private val logger = Logger.getInstance(ClaudeSession::class.java)
+    private val lifecycleLock = Any()
+
+    val stateMachine = SessionStateMachine()
+
+    @Volatile
+    var customName: String? = null
+        private set
+
+    @Volatile
+    var oscTitle: String? = null
+        private set
+
+    @Volatile
+    private var isDisposed = false
+
+    @Volatile
+    private var currentProcess: PtyProcess? = null
+
+    @Volatile
+    private var currentHookSettingsFile: Path? = null
+
+    @Volatile
+    private var hookServerRef: HookCallbackServer? = null
+
+    @Volatile
+    private var terminalWidget: JBTerminalWidget? = null
+
+    val displayTitle: String
+        get() = customName?.takeIf { it.isNotBlank() }
+            ?: oscTitle?.takeIf { it.isNotBlank() }
+            ?: defaultName
+
+    val status: SessionStatus
+        get() = stateMachine.status
+
+    val component: JComponent?
+        get() = testComponentOverride ?: terminalWidget?.component
+
+    /**
+     * The Claude Code conversation ID for this session (either the resumed ID or our generated UUID
+     * passed to `claude --session-id`), enabling seamless pinning and resuming.
+     */
+    val claudeConversationId: String
+        get() = resumeTargetId?.takeIf { it.isNotBlank() } ?: id
+
+    /**
+     * Unique Swing CardLayout key for the current process generation so restarts mount a fresh card.
+     */
+    val cardKey: String
+        get() = "session:$id:${stateMachine.generation}"
+
+    fun setCustomName(name: String?) {
+        customName = name?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Starts (or restarts) the Claude Code PTY process and attaches a fresh [JBTerminalWidget].
+     */
+    fun startProcess(
+        workingDirectory: Path,
+        executablePath: String,
+        extraArgs: List<String>,
+        extraEnv: Map<String, String>,
+        settings: ClaudeSessionsSettings,
+        hookServer: HookCallbackServer,
+        generation: Int,
+        onStateChanged: () -> Unit,
+        onTitleChanged: () -> Unit,
+        onFocusGained: () -> Unit
+    ) {
+        synchronized(lifecycleLock) {
+            if (isDisposed) return
+
+            teardownCurrentProcessLocked()
+            hookServerRef = hookServer
+
+            val hookSettingsFile = hookServer.createHookSettingsFile(id, generation)
+            currentHookSettingsFile = hookSettingsFile
+
+            val isWindows = SystemInfo.isWindows
+            val command = buildList {
+                if (isWindows && (executablePath.endsWith(".cmd", ignoreCase = true) || executablePath.endsWith(".bat", ignoreCase = true))) {
+                    add("cmd.exe")
+                    add("/c")
+                }
+                add(executablePath)
+                add("--settings")
+                add(hookSettingsFile.toAbsolutePath().toString())
+                if (!resumeTargetId.isNullOrBlank()) {
+                    add("--resume")
+                    add(resumeTargetId)
+                } else {
+                    add("--session-id")
+                    add(id)
+                }
+                addAll(extraArgs)
+            }
+
+            val env = buildProcessEnvironment(extraEnv)
+
+            val builder = PtyProcessBuilder()
+                .setCommand(command.toTypedArray())
+                .setEnvironment(env)
+                .setDirectory(workingDirectory.toAbsolutePath().toString())
+                .setInitialColumns(120)
+                .setInitialRows(30)
+                .setConsole(false)
+            if (isWindows) {
+                builder.setUseWinConPty(true)
+                builder.setWindowsAnsiColorEnabled(true)
+            }
+            val process = builder.start()
+
+            currentProcess = process
+
+            val settingsProvider = ClaudeTerminalSettingsProvider(settings)
+            val widget = JBTerminalWidget(project, settingsProvider, this)
+            terminalWidget = widget
+
+            widget.terminalPanel.addFocusListener(object : FocusAdapter() {
+                override fun focusGained(e: FocusEvent?) {
+                    if (!isDisposed) {
+                        onFocusGained()
+                    }
+                }
+            })
+
+            val connector = SessionTtyConnector(
+                ptyProcess = process,
+                command = command,
+                onTitleChanged = { newTitle ->
+                    if (!isDisposed && oscTitle != newTitle) {
+                        oscTitle = newTitle
+                        onTitleChanged()
+                    }
+                },
+                onUserInput = { bytes ->
+                    if (!isDisposed && stateMachine.onUserInput(bytes)) {
+                        onStateChanged()
+                    }
+                }
+            )
+
+            widget.start(connector)
+
+            process.onExit().thenAccept { exitedProcess ->
+                if (isDisposed) return@thenAccept
+                val exitCode = runCatching { exitedProcess.exitValue() }.getOrDefault(-1)
+                if (stateMachine.onProcessExited(exitCode, generation)) {
+                    onStateChanged()
+                }
+            }
+        }
+    }
+
+    fun requestTerminalFocus() {
+        val widget = terminalWidget ?: return
+        widget.terminalPanel.requestFocusInWindow()
+    }
+
+    fun applyLiveTerminalSettings() {
+        val widget = terminalWidget ?: return
+        try {
+            widget.terminalPanel.fontChanged()
+            widget.terminalPanel.repaint()
+        } catch (e: Exception) {
+            logger.debug("Unable to apply live terminal settings", e)
+        }
+    }
+
+    private fun buildProcessEnvironment(extraEnv: Map<String, String>): Map<String, String> {
+        val env = LinkedHashMap<String, String>()
+        fun putMerged(map: Map<String, String>) {
+            if (!SystemInfo.isWindows) {
+                env.putAll(map)
+                return
+            }
+            for ((k, v) in map) {
+                val existingKey = env.keys.firstOrNull { it.equals(k, ignoreCase = true) }
+                if (existingKey != null && existingKey != k) {
+                    env.remove(existingKey)
+                }
+                env[k] = v
+            }
+        }
+        putMerged(System.getenv())
+        try {
+            putMerged(EnvironmentUtil.getEnvironmentMap())
+        } catch (e: Exception) {
+            logger.debug("Falling back to JVM environment map", e)
+        }
+        if (env.keys.none { it.equals("TERM", ignoreCase = true) }) env["TERM"] = "xterm-256color"
+        if (env.keys.none { it.equals("COLORTERM", ignoreCase = true) }) env["COLORTERM"] = "truecolor"
+        putMerged(extraEnv)
+        return env
+    }
+
+    private fun teardownCurrentProcessLocked() {
+        val proc = currentProcess
+        currentProcess = null
+        if (proc != null) {
+            terminateProcessTree(proc)
+        }
+
+        val widget = terminalWidget
+        terminalWidget = null
+        if (widget != null) {
+            try {
+                Disposer.dispose(widget)
+            } catch (e: Exception) {
+                logger.debug("Error disposing terminal widget", e)
+            }
+        }
+
+        val hookFile = currentHookSettingsFile
+        currentHookSettingsFile = null
+        hookServerRef?.deleteTempFile(hookFile)
+    }
+
+    private fun terminateProcessTree(process: PtyProcess) {
+        try {
+            val handle = process.toHandle()
+            handle.descendants().forEach { descendant ->
+                try { descendant.destroy() } catch (_: Exception) {}
+            }
+            try { process.destroy() } catch (_: Exception) {}
+            if (process.isAlive) {
+                handle.descendants().forEach { descendant ->
+                    try { descendant.destroyForcibly() } catch (_: Exception) {}
+                }
+                try { process.destroyForcibly() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            logger.debug("Error terminating Claude process tree", e)
+            try { process.destroyForcibly() } catch (_: Exception) {}
+        }
+    }
+
+    override fun dispose() {
+        synchronized(lifecycleLock) {
+            if (isDisposed) return
+            isDisposed = true
+            teardownCurrentProcessLocked()
+            hookServerRef = null
+        }
+    }
+}

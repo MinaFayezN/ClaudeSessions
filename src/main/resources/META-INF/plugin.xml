@@ -8,10 +8,6 @@
         <p><b>Claude Sessions</b> is a lightweight, dedicated multi-session terminal for <b>Claude Code</b> inside <b>IntelliJ IDEA</b> and <b>Android Studio</b> (Linux, macOS, and Windows).</p>
         <p>Run multiple parallel Claude Code sessions in your project with a clean, scannable top session header, collapsible live spend dashboard, embedded session search, recent sessions list, and session pinning — with full Light &amp; Dark IDE theme parity.</p>
 
-        <p>
-            <img src="https://raw.githubusercontent.com/MinaFayezN/ClaudeSessions/main/docs/images/dark-theme-preview.png" alt="Claude Sessions Dark Theme Preview" width="700" />
-        </p>
-
         <h3>Supported IDEs &amp; Platforms</h3>
         <ul>
             <li><b>IntelliJ IDEA</b>: 2026.2+ (Community &amp; Ultimate)</li>

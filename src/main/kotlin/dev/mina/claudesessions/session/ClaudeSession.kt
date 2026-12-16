@@ -22,6 +22,7 @@ import dev.mina.claudesessions.hooks.HookCallbackServer
 import dev.mina.claudesessions.model.SessionStateMachine
 import dev.mina.claudesessions.model.SessionStatus
 import dev.mina.claudesessions.settings.ClaudeSessionsSettings
+import dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser
 import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
 import dev.mina.claudesessions.terminal.SessionTtyConnector
 import java.awt.event.FocusAdapter
@@ -62,6 +63,9 @@ class ClaudeSession(
 
     private val baselineDescendantPids = ConcurrentHashMap.newKeySet<Long>()
     private val trackedBackgroundPids = ConcurrentHashMap.newKeySet<Long>()
+
+    @Volatile
+    private var baselineCaptured = false
 
     @Volatile
     private var currentProcess: PtyProcess? = null
@@ -283,6 +287,7 @@ class ClaudeSession(
         hookServerRef?.deleteTempFile(hookFile)
         baselineDescendantPids.clear()
         trackedBackgroundPids.clear()
+        baselineCaptured = false
     }
 
     /**
@@ -300,6 +305,7 @@ class ClaudeSession(
                 .toList()
             baselineDescendantPids.clear()
             baselineDescendantPids.addAll(alive)
+            baselineCaptured = true
         } catch (_: Exception) {
             // Process may have exited concurrently
         }
@@ -338,22 +344,73 @@ class ClaudeSession(
     }
 
     /**
-     * Fast poll that only inspects already-tracked background PIDs (zero cost when idle).
+     * Polls all live background signals for this session:
+     * 1. `~/.claude/sessions/{pid}.json` (Claude Code's native status file: `status = "shell"`, live `name`)
+     * 2. Rendered bottom lines of `JBTerminalWidget.terminalTextBuffer` (`1 monitor`, `1 shell`, `2 background tasks`, `1 agent`, `1 cron`)
+     * 3. Non-baseline OS child processes under the PTY (catches `run_in_background`, `Ctrl+B`, `! cmd &`)
      */
-    fun pollTrackedBackgroundProcesses(): Boolean {
-        if (isDisposed || trackedBackgroundPids.isEmpty()) return false
-        val proc = currentProcess
-        if (proc == null || !proc.isAlive) {
+    fun pollLiveSignals(): Boolean {
+        if (isDisposed) return false
+        val proc = currentProcess ?: return false
+        if (!proc.isAlive) {
             trackedBackgroundPids.clear()
             return stateMachine.updateBackgroundProcessCount(0)
         }
-        return try {
-            trackedBackgroundPids.removeIf { pid ->
-                !ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+
+        var changed = false
+
+        // 1. Native ~/.claude/sessions/{pid}.json status & live session name
+        val statusFile = ClaudeSessionStatusFileReader.readForPid(proc.pid())
+        if (statusFile?.name != null && customName.isNullOrBlank() && oscTitle != statusFile.name) {
+            oscTitle = statusFile.name
+            changed = true
+        }
+
+        // 2. Rendered terminal TUI footer (authoritative live truth for monitors, shells, agents, crons)
+        val bottomLines = readTerminalBottomLines(maxLines = 6)
+        val footerState = bottomLines?.let { ClaudeTerminalFooterParser.parse(it) }
+
+        // 3. Baseline-filtered OS child processes (catches background shells even if scrolled/hidden)
+        if (!baselineCaptured && stateMachine.status == SessionStatus.IDLE && statusFile?.status != "shell" && (footerState == null || footerState.isEmpty)) {
+            captureBaselineDescendants()
+        } else if (baselineCaptured) {
+            if (scanBackgroundDescendants()) {
+                changed = true
             }
-            stateMachine.updateBackgroundProcessCount(trackedBackgroundPids.size)
+        }
+
+        if (stateMachine.updateObservedBackgroundState(footerState, statusFile?.status)) {
+            changed = true
+        }
+        return changed
+    }
+
+    /**
+     * Safely reads the bottom [maxLines] non-blank lines from JediTerm's screen buffer.
+     */
+    private fun readTerminalBottomLines(maxLines: Int): List<String>? {
+        val widget = terminalWidget ?: return null
+        val buffer = widget.terminalTextBuffer
+        return try {
+            buffer.lock()
+            try {
+                val screenHeight = buffer.screenLinesCount.coerceAtMost(buffer.height)
+                if (screenHeight <= 0) return emptyList()
+                val collected = ArrayList<String>(maxLines)
+                for (row in (screenHeight - 1) downTo 0) {
+                    val text = buffer.getLine(row).text.trim()
+                    if (text.isNotEmpty()) {
+                        collected.add(text)
+                        if (collected.size >= maxLines) break
+                    }
+                }
+                collected.reverse()
+                collected
+            } finally {
+                buffer.unlock()
+            }
         } catch (_: Exception) {
-            false
+            null
         }
     }
 

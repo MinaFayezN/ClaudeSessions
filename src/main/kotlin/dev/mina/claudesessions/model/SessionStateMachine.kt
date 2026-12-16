@@ -8,6 +8,7 @@
  */
 package dev.mina.claudesessions.model
 
+import dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
@@ -66,15 +67,31 @@ class SessionStateMachine(
     @Volatile
     private var activeBackgroundProcessCount: Int = 0
 
+    @Volatile
+    private var footerBackgroundState: ClaudeTerminalFooterParser.FooterBackgroundState =
+        ClaudeTerminalFooterParser.FooterBackgroundState.EMPTY
+
+    @Volatile
+    private var statusFileShellActive: Boolean = false
+
     private fun computeBackgroundCountsLocked(): BackgroundCounts {
         if (status == SessionStatus.EXITED) return BackgroundCounts.EMPTY
-        // Monitors often own a child shell PID; subtract active monitors so a monitor isn't double-counted as a shell too.
-        val shellCount = (activeBackgroundProcessCount - activeMonitorCount).coerceAtLeast(0)
+        val footer = footerBackgroundState
+        val monitors = maxOf(activeMonitorCount, footer.monitors)
+        val agents = maxOf(activeSubagentCount, footer.agents)
+        val crons = maxOf(activeCronCount, footer.crons)
+        // Monitors often own a child shell PID; subtract active monitors so a monitor isn't double-counted as a shell.
+        val osShells = (activeBackgroundProcessCount - monitors).coerceAtLeast(0)
+        val fileShells = if (statusFileShellActive) 1 else 0
+        val shells = maxOf(footer.shells, osShells, fileShells)
+        val specificTotal = monitors + agents + crons + shells
+        val genericTasks = if (specificTotal == 0) footer.genericTasks else 0
         return BackgroundCounts(
-            monitors = activeMonitorCount,
-            agents = activeSubagentCount,
-            crons = activeCronCount,
-            shells = shellCount
+            monitors = monitors,
+            agents = agents,
+            crons = crons,
+            shells = shells,
+            genericTasks = genericTasks
         )
     }
 
@@ -237,11 +254,43 @@ class SessionStateMachine(
         true
     }
 
+    /**
+     * Updates live background state observed from Claude Code's rendered terminal footer
+     * (`1 monitor`, `1 shell`, `2 background tasks`, `1 local agent`, `1 cron`) and native
+     * `~/.claude/sessions/{pid}.json` status file (`status = "shell"`).
+     *
+     * Self-clears stale hook monitor counts when Claude's own live footer and OS processes
+     * both report zero background activity while Idle.
+     */
+    fun updateObservedBackgroundState(
+        footer: ClaudeTerminalFooterParser.FooterBackgroundState?,
+        sessionFileStatus: String?
+    ): Boolean = synchronized(lock) {
+        if (status == SessionStatus.EXITED) return false
+        val previousBg = computeBackgroundCountsLocked()
+
+        val nextFooter = footer ?: ClaudeTerminalFooterParser.FooterBackgroundState.EMPTY
+        val nextFileShell = sessionFileStatus.equals("shell", ignoreCase = true)
+        footerBackgroundState = nextFooter
+        statusFileShellActive = nextFileShell
+
+        if (footer != null && footer.isEmpty && !nextFileShell && activeBackgroundProcessCount == 0 && status == SessionStatus.IDLE) {
+            activeMonitorCount = 0
+        }
+
+        val newBg = computeBackgroundCountsLocked()
+        if (newBg == previousBg) return false
+        lastActivityEpochMs = clock()
+        true
+    }
+
     private fun clearBackgroundCountersLocked() {
         activeSubagentCount = 0
         activeMonitorCount = 0
         activeCronCount = 0
         activeBackgroundProcessCount = 0
+        footerBackgroundState = ClaudeTerminalFooterParser.FooterBackgroundState.EMPTY
+        statusFileShellActive = false
     }
 
     /**
@@ -354,12 +403,13 @@ class SessionStateMachine(
         val monitors: Int,
         val agents: Int,
         val crons: Int,
-        val shells: Int
+        val shells: Int,
+        val genericTasks: Int = 0
     ) {
-        val total: Int get() = monitors + agents + crons + shells
+        val total: Int get() = monitors + agents + crons + shells + genericTasks
 
         companion object {
-            val EMPTY = BackgroundCounts(0, 0, 0, 0)
+            val EMPTY = BackgroundCounts(0, 0, 0, 0, 0)
         }
     }
 

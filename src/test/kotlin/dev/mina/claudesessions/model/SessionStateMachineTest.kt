@@ -328,4 +328,42 @@ class SessionStateMachineTest {
         assertFalse(sm.hasBackgroundWork)
         assertNull(sm.snapshot().backgroundCompactLabel)
     }
+
+    @Test
+    fun mergesTerminalFooterAndSessionStatusFileAndSelfClears() {
+        val sm = SessionStateMachine()
+
+        // 1. Native ~/.claude/sessions/{pid}.json reports status="shell" -> shows "1 shell"
+        assertTrue(sm.updateObservedBackgroundState(footer = null, sessionFileStatus = "shell"))
+        assertEquals(SessionStatus.IDLE, sm.status)
+        assertEquals("1 shell", sm.snapshot().backgroundCompactLabel)
+
+        // 2. Terminal footer reports "1 monitor" while status file is "idle" -> shows "1 monitor"
+        assertTrue(
+            sm.updateObservedBackgroundState(
+                footer = dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser.FooterBackgroundState(monitors = 1),
+                sessionFileStatus = "idle"
+            )
+        )
+        assertEquals("1 monitor", sm.snapshot().backgroundCompactLabel)
+
+        // 3. Footer reports generic "2 background tasks" -> shows "2 bg"
+        assertTrue(
+            sm.updateObservedBackgroundState(
+                footer = dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser.FooterBackgroundState(genericTasks = 2),
+                sessionFileStatus = "idle"
+            )
+        )
+        assertEquals("2 bg", sm.snapshot().backgroundCompactLabel)
+
+        // 4. Footer clears to EMPTY and status file is idle -> self-clears back to plain Idle
+        assertTrue(
+            sm.updateObservedBackgroundState(
+                footer = dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser.FooterBackgroundState.EMPTY,
+                sessionFileStatus = "idle"
+            )
+        )
+        assertFalse(sm.hasBackgroundWork)
+        assertNull(sm.snapshot().backgroundCompactLabel)
+    }
 }

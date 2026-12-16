@@ -472,7 +472,7 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         if (isDisposed) return
         var anyChanged = false
         for (session in sessionsList) {
-            if (session.pollTrackedBackgroundProcesses()) {
+            if (session.pollLiveSignals()) {
                 anyChanged = true
             }
         }

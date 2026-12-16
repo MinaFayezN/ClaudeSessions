@@ -474,6 +474,16 @@ class SessionStateMachine(
          */
         internal fun isEscapeNavigationSequence(bytes: ByteArray): Boolean {
             if (bytes.size >= 2 && bytes[0] == ESC && (bytes[1] == '['.code.toByte() || bytes[1] == 'O'.code.toByte())) {
+                // Bracketed paste (ESC[200~ ... ESC[201~) carries user text/Enter and is not arrow navigation.
+                if (bytes.size >= 6 &&
+                    bytes[1] == '['.code.toByte() &&
+                    bytes[2] == '2'.code.toByte() &&
+                    bytes[3] == '0'.code.toByte() &&
+                    bytes[4] == '0'.code.toByte() &&
+                    bytes[5] == '~'.code.toByte()
+                ) {
+                    return false
+                }
                 return true
             }
             return false

@@ -193,19 +193,26 @@ class ClaudeDashboardPanel(
 
         CompletableFuture.supplyAsync({
             ClaudeUsageScanner.scan()
-        }, AppExecutorUtil.getAppExecutorService()).whenComplete { snapshot, _ ->
+        }, AppExecutorUtil.getAppExecutorService()).whenComplete { snapshot, error ->
             scanning.set(false)
-            if (isDisposed || snapshot == null) return@whenComplete
-            lastUsageSnapshot = snapshot
-            val app = ApplicationManager.getApplication()
-            if (app == null || app.isDispatchThread) {
-                applyUsageSnapshot(snapshot)
-            } else {
-                app.invokeLater {
-                    if (!isDisposed) {
+            if (isDisposed) return@whenComplete
+            val updateUi = {
+                if (!isDisposed) {
+                    if (error != null || snapshot == null) {
+                        dailySpendCard.setMetric("—", "Unable to read local logs", SessionStatusStyle.TEXT_SECONDARY)
+                        monthlySpendCard.setMetric("—", "Unable to read local logs", SessionStatusStyle.TEXT_SECONDARY)
+                    } else {
+                        lastUsageSnapshot = snapshot
                         applyUsageSnapshot(snapshot)
                     }
                 }
+            }
+            val app = ApplicationManager.getApplication()
+            when {
+                app != null && app.isDispatchThread -> updateUi()
+                app != null -> app.invokeLater(updateUi)
+                SwingUtilities.isEventDispatchThread() -> updateUi()
+                else -> SwingUtilities.invokeLater(updateUi)
             }
         }
     }

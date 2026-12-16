@@ -137,6 +137,8 @@ object SessionSearchPopup {
 
         private val searchGeneration = AtomicInteger(0)
         private var currentHits: List<ClaudeSessionSearchEngine.SearchHit> = emptyList()
+        private var renderedCards: List<SearchResultCard> = emptyList()
+        private var selectedIndex: Int = 0
         private var popupRef: JBPopup? = null
 
         private val debounceTimer = Timer(180) {
@@ -207,8 +209,25 @@ object SessionSearchPopup {
 
             searchField.textEditor.addKeyListener(object : KeyAdapter() {
                 override fun keyPressed(e: KeyEvent) {
-                    if (e.keyCode == KeyEvent.VK_ENTER && currentHits.isNotEmpty()) {
-                        resumeAndClose(currentHits.first())
+                    when (e.keyCode) {
+                        KeyEvent.VK_DOWN -> {
+                            if (currentHits.isNotEmpty()) {
+                                updateSelectedIndex((selectedIndex + 1).coerceAtMost(currentHits.lastIndex))
+                                e.consume()
+                            }
+                        }
+                        KeyEvent.VK_UP -> {
+                            if (currentHits.isNotEmpty()) {
+                                updateSelectedIndex((selectedIndex - 1).coerceAtLeast(0))
+                                e.consume()
+                            }
+                        }
+                        KeyEvent.VK_ENTER -> {
+                            if (currentHits.isNotEmpty()) {
+                                val target = currentHits.getOrNull(selectedIndex) ?: currentHits.first()
+                                resumeAndClose(target)
+                            }
+                        }
                     }
                 }
             })
@@ -276,6 +295,8 @@ object SessionSearchPopup {
 
         private fun renderHits(hits: List<ClaudeSessionSearchEngine.SearchHit>, queryText: String) {
             currentHits = hits
+            selectedIndex = 0
+            renderedCards = emptyList()
             resultsContainer.removeAll()
 
             statusLabel.text = when {
@@ -297,7 +318,7 @@ object SessionSearchPopup {
                         } else {
                             "No sessions matched \"$queryText\" in this scope."
                         }
-                    ).apply {
+                    ).disableHtml().apply {
                         foreground = UIUtil.getContextHelpForeground()
                         alignmentX = Component.CENTER_ALIGNMENT
                     }
@@ -315,12 +336,17 @@ object SessionSearchPopup {
                 }
                 resultsContainer.add(emptyStack)
             } else {
+                val cards = ArrayList<SearchResultCard>(hits.size)
                 for ((idx, hit) in hits.withIndex()) {
                     if (idx > 0) {
                         resultsContainer.add(Box.createVerticalStrut(JBUI.scale(6)))
                     }
-                    resultsContainer.add(SearchResultCard(hit) { resumeAndClose(hit) })
+                    val card = SearchResultCard(hit) { resumeAndClose(hit) }
+                    card.setKeyboardSelected(idx == 0)
+                    cards.add(card)
+                    resultsContainer.add(card)
                 }
+                renderedCards = cards
             }
 
             resultsContainer.add(Box.createVerticalGlue())
@@ -329,6 +355,14 @@ object SessionSearchPopup {
             SwingUtilities.invokeLater {
                 scrollPane.verticalScrollBar.value = 0
             }
+        }
+
+        private fun updateSelectedIndex(newIndex: Int) {
+            if (renderedCards.isEmpty()) return
+            val clamped = newIndex.coerceIn(0, renderedCards.lastIndex)
+            selectedIndex = clamped
+            renderedCards.forEachIndexed { idx, card -> card.setKeyboardSelected(idx == clamped) }
+            renderedCards[clamped].scrollRectToVisible(renderedCards[clamped].bounds)
         }
 
         private fun resumeAndClose(hit: ClaudeSessionSearchEngine.SearchHit) {
@@ -343,6 +377,14 @@ object SessionSearchPopup {
     ) : JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(4))) {
 
         private var hovered = false
+        private var keyboardSelected = false
+
+        fun setKeyboardSelected(selected: Boolean) {
+            if (keyboardSelected != selected) {
+                keyboardSelected = selected
+                repaint()
+            }
+        }
 
         init {
             isOpaque = false
@@ -412,6 +454,8 @@ object SessionSearchPopup {
                 add(resumePill, BorderLayout.EAST)
             }
 
+            val childLabels = mutableListOf<JBLabel>(titleLabel)
+
             val centerStack = JPanel().apply {
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
                 isOpaque = false
@@ -426,6 +470,7 @@ object SessionSearchPopup {
                         foreground = SessionStatusStyle.TEXT_SECONDARY
                         alignmentX = Component.LEFT_ALIGNMENT
                     }
+                    childLabels.add(previewLabel)
                     add(previewLabel)
                 }
 
@@ -437,6 +482,7 @@ object SessionSearchPopup {
                         foreground = SessionStatusStyle.TEXT_PRIMARY
                         alignmentX = Component.LEFT_ALIGNMENT
                     }
+                    childLabels.add(snippetLabel)
                     add(snippetLabel)
                 }
 
@@ -454,6 +500,7 @@ object SessionSearchPopup {
                     foreground = SessionStatusStyle.TEXT_SECONDARY
                     alignmentX = Component.LEFT_ALIGNMENT
                 }
+                childLabels.add(metaLabel)
                 add(metaLabel)
             }
 
@@ -480,7 +527,7 @@ object SessionSearchPopup {
                 }
             }
             addMouseListener(mouseHandler)
-            titleLabel.addMouseListener(mouseHandler)
+            childLabels.forEach { it.addMouseListener(mouseHandler) }
         }
 
         override fun getMaximumSize(): Dimension {
@@ -493,9 +540,10 @@ object SessionSearchPopup {
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
                 val arc = JBUI.scale(8)
-                g2.color = if (hovered) SessionStatusStyle.PILL_HOVER_BG else SessionStatusStyle.PILL_IDLE_BG
+                val highlighted = hovered || keyboardSelected
+                g2.color = if (highlighted) SessionStatusStyle.PILL_HOVER_BG else SessionStatusStyle.PILL_IDLE_BG
                 g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-                g2.color = if (hovered) SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR else SessionStatusStyle.CARD_BORDER
+                g2.color = if (highlighted) SessionStatusStyle.ACTIVE_ACCENT_BAR_COLOR else SessionStatusStyle.CARD_BORDER
                 g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()

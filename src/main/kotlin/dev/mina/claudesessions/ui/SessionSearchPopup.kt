@@ -255,7 +255,10 @@ object SessionSearchPopup {
             )
 
             CompletableFuture.supplyAsync({
-                ClaudeSessionSearchEngine.search(query)
+                ClaudeSessionSearchEngine.search(
+                    query = query,
+                    isCancelled = { searchGeneration.get() != gen || project.isDisposed }
+                )
             }, AppExecutorUtil.getAppExecutorService()).whenComplete { hits, error ->
                 if (error != null) {
                     logger.warn("Error searching Claude sessions", error)

@@ -9,17 +9,21 @@
 package dev.mina.claudesessions.session
 
 import dev.mina.claudesessions.model.HookPayloadParser
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 
 /**
  * Reads Claude Code's native per-process session status file (`~/.claude/sessions/{pid}.json`).
  *
- * Claude Code writes live status (`"busy"`, `"waiting"`, `"shell"`, `"idle"`), live session `name`,
- * and `sessionId` to this file across Linux, macOS, and Windows.
+ * Enforces `NOFOLLOW_LINKS` and a 16 KB read cap to prevent symlink traversal and OOM on
+ * corrupted or maliciously oversized status files.
  */
 object ClaudeSessionStatusFileReader {
+
+    private const val MAX_STATUS_FILE_BYTES = 16 * 1024
 
     data class StatusFileSnapshot(
         val pid: Long,
@@ -30,13 +34,13 @@ object ClaudeSessionStatusFileReader {
 
     fun readForPid(
         pid: Long,
-        sessionsDir: Path = defaultSessionsDir()
+        sessionsDir: Path? = defaultSessionsDir()
     ): StatusFileSnapshot? {
-        if (pid <= 0L) return null
+        if (pid <= 0L || sessionsDir == null) return null
         val file = sessionsDir.resolve("$pid.json")
-        if (!Files.isRegularFile(file)) return null
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return null
         return try {
-            val content = Files.readString(file, StandardCharsets.UTF_8)
+            val content = readBoundedUtf8(file, MAX_STATUS_FILE_BYTES)
             if (content.isBlank()) return null
             val status = HookPayloadParser.extractStringField(content, "status", maxChars = 64)
                 ?.trim()
@@ -59,6 +63,24 @@ object ClaudeSessionStatusFileReader {
         }
     }
 
-    fun defaultSessionsDir(): Path =
-        Path.of(System.getProperty("user.home", "."), ".claude", "sessions")
+    private fun readBoundedUtf8(file: Path, maxBytes: Int): String {
+        Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS).use { input ->
+            val out = ByteArrayOutputStream(1024)
+            val buf = ByteArray(4096)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+            return out.toString(StandardCharsets.UTF_8)
+        }
+    }
+
+    fun defaultSessionsDir(): Path? {
+        val home = System.getProperty("user.home")?.trim()
+        if (home.isNullOrEmpty()) return null
+        return Path.of(home, ".claude", "sessions")
+    }
 }

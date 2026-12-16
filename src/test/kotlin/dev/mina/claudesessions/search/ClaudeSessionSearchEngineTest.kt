@@ -228,4 +228,68 @@ class ClaudeSessionSearchEngineTest {
             tempRoot.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectsSymlinkedArchivedTranscriptsAndHandlesHugeLinesAndCancellation() {
+        val tempRoot = Files.createTempDirectory("claude-search-sec")
+        try {
+            val liveDir = tempRoot.resolve("live")
+            val archiveDir = tempRoot.resolve("archive")
+            val projDir = archiveDir.resolve("-workspace-app")
+            Files.createDirectories(projDir)
+
+            // 1. Symlinked archive file must be rejected by restoreArchivedSessionIfNeeded
+            val secret = tempRoot.resolve("secret.jsonl")
+            Files.writeString(secret, """{"type":"user","message":{"role":"user","content":"secret"}}""")
+            val symlinkFile = projDir.resolve("symlink-sess.jsonl")
+            Files.createSymbolicLink(symlinkFile, secret)
+            val fakeHit = ClaudeSessionSearchEngine.SearchHit(
+                sessionId = "symlink-sess",
+                title = "Symlink",
+                promptPreview = null,
+                matchedSnippet = null,
+                matchedTerm = null,
+                matchCount = 0,
+                cwd = null,
+                gitBranch = null,
+                lastModifiedEpochMs = 1L,
+                isArchived = true,
+                sourcePath = symlinkFile
+            )
+            assertEquals(false, ClaudeSessionSearchEngine.restoreArchivedSessionIfNeeded(fakeHit, liveDir, archiveDir))
+
+            // 2. Unsafe filename stem with shell metacharacter is ignored by search
+            Files.writeString(
+                projDir.resolve("evil&calc.jsonl"),
+                """{"type":"user","message":{"role":"user","content":"needle"}}"""
+            )
+            // 3. Oversized >512 KB single line is bounded cleanly without OOM
+            val bigLine = """{"type":"user","message":{"role":"user","content":"needle ${"x".repeat(600_000)}"}}"""
+            Files.writeString(projDir.resolve("safe-huge-1.jsonl"), bigLine)
+
+            val hits = ClaudeSessionSearchEngine.search(
+                query = ClaudeSessionSearchEngine.SearchQuery("needle", ClaudeSessionSearchEngine.SearchScope.ALL_PROJECTS),
+                liveProjectsDir = liveDir,
+                archiveProjectsDir = archiveDir
+            )
+            assertEquals(listOf("safe-huge-1"), hits.map { it.sessionId })
+
+            // 4. Cooperative cancellation stops immediately
+            val cancelledHits = ClaudeSessionSearchEngine.search(
+                query = ClaudeSessionSearchEngine.SearchQuery("needle", ClaudeSessionSearchEngine.SearchScope.ALL_PROJECTS),
+                liveProjectsDir = liveDir,
+                archiveProjectsDir = archiveDir,
+                isCancelled = { true }
+            )
+            assertTrue(cancelledHits.isEmpty())
+
+            // 5. HTML entity collision: searching "amp" or "lt" in "A & B < C" does not corrupt &amp; / &lt;
+            val html = dev.mina.claudesessions.ui.SessionSearchPopup.formatHighlightedSnippetHtml("A & B < C amp lt", "amp")
+            assertTrue(html.contains("&amp;"))
+            assertTrue(html.contains("&lt;"))
+            assertTrue(html.contains("<b style="))
+        } finally {
+            tempRoot.toFile().deleteRecursively()
+        }
+    }
 }

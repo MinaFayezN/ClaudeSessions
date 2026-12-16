@@ -19,6 +19,7 @@ import java.nio.channels.FileChannel
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -105,8 +106,10 @@ object ClaudeSessionSearchEngine {
         query: SearchQuery,
         liveProjectsDir: Path = defaultLiveProjectsDir(),
         archiveProjectsDir: Path = defaultArchiveProjectsDir(),
-        now: Instant = Instant.now()
+        now: Instant = Instant.now(),
+        isCancelled: () -> Boolean = { false }
     ): List<SearchHit> {
+        if (isCancelled()) return emptyList()
         val terms = parseQueryTerms(query.text)
         val cutoffMs = query.timeRange.days?.let { days ->
             now.minus(Duration.ofDays(days)).toEpochMilli()
@@ -124,12 +127,14 @@ object ClaudeSessionSearchEngine {
 
         val results = ArrayList<SearchHit>(query.limit.coerceAtLeast(1))
         for (candidate in candidates) {
+            if (isCancelled()) return emptyList()
             if (results.size >= query.limit) break
             val hit = inspectSessionFile(
                 candidate = candidate,
                 terms = terms,
                 closedAtEpochMs = query.recentlyClosedOrder[candidate.sessionId],
-                pluginTitle = query.recentlyClosedTitles[candidate.sessionId]
+                pluginTitle = query.recentlyClosedTitles[candidate.sessionId],
+                isCancelled = isCancelled
             )
             if (hit != null) {
                 results.add(hit)
@@ -141,6 +146,8 @@ object ClaudeSessionSearchEngine {
     /**
      * If [hit] comes from `~/claude-archive/projects/`, copies its transcript (and optional
      * sidecar folder) back into `~/.claude/projects/` so `claude --resume <id>` can open it.
+     *
+     * Rejects symbolic links and verifies real-path containment inside [archiveProjectsDir].
      */
     fun restoreArchivedSessionIfNeeded(
         hit: SearchHit,
@@ -149,21 +156,33 @@ object ClaudeSessionSearchEngine {
     ): Boolean {
         if (!hit.isArchived) return true
         return try {
-            val normalizedArchive = archiveProjectsDir.toAbsolutePath().normalize()
-            val normalizedSource = hit.sourcePath.toAbsolutePath().normalize()
-            if (!normalizedSource.startsWith(normalizedArchive)) return false
+            if (Files.isSymbolicLink(hit.sourcePath)) return false
+            if (!Files.isRegularFile(hit.sourcePath, LinkOption.NOFOLLOW_LINKS)) return false
 
-            val relative = normalizedArchive.relativize(normalizedSource)
-            val destination = liveProjectsDir.resolve(relative)
-            if (!Files.exists(destination)) {
+            val realArchive = archiveProjectsDir.toRealPath()
+            val realSource = hit.sourcePath.toRealPath()
+            if (!realSource.startsWith(realArchive)) return false
+
+            val relative = realArchive.relativize(realSource)
+            val normalizedLive = liveProjectsDir.toAbsolutePath().normalize()
+            val destination = normalizedLive.resolve(relative).normalize()
+            if (!destination.startsWith(normalizedLive)) return false
+            if (Files.isSymbolicLink(destination)) return false
+
+            if (!Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
                 Files.createDirectories(destination.parent)
-                Files.copy(normalizedSource, destination, StandardCopyOption.REPLACE_EXISTING)
+                Files.copy(realSource, destination, StandardCopyOption.REPLACE_EXISTING)
 
-                val sidecarName = normalizedSource.fileName.toString().removeSuffix(".jsonl")
-                val sidecarSource = normalizedSource.parent.resolve(sidecarName)
-                if (Files.isDirectory(sidecarSource)) {
-                    val sidecarDest = destination.parent.resolve(sidecarName)
-                    copyDirectoryRecursively(sidecarSource, sidecarDest)
+                val sidecarName = realSource.fileName.toString().removeSuffix(".jsonl")
+                val sidecarSource = realSource.parent.resolve(sidecarName)
+                if (!Files.isSymbolicLink(sidecarSource) && Files.isDirectory(sidecarSource, LinkOption.NOFOLLOW_LINKS)) {
+                    val realSidecar = sidecarSource.toRealPath()
+                    if (realSidecar.startsWith(realArchive)) {
+                        val sidecarDest = destination.parent.resolve(sidecarName).normalize()
+                        if (sidecarDest.startsWith(normalizedLive) && !Files.isSymbolicLink(sidecarDest)) {
+                            copyDirectoryRecursively(realSidecar, sidecarDest)
+                        }
+                    }
                 }
             }
             true
@@ -174,12 +193,16 @@ object ClaudeSessionSearchEngine {
     }
 
     private fun copyDirectoryRecursively(source: Path, dest: Path) {
+        val normalizedDest = dest.toAbsolutePath().normalize()
         Files.walk(source).use { stream ->
             stream.forEach { src ->
-                val target = dest.resolve(source.relativize(src))
-                if (Files.isDirectory(src)) {
+                if (Files.isSymbolicLink(src)) return@forEach
+                val target = normalizedDest.resolve(source.relativize(src)).normalize()
+                if (!target.startsWith(normalizedDest)) return@forEach
+                if (Files.isSymbolicLink(target)) return@forEach
+                if (Files.isDirectory(src, LinkOption.NOFOLLOW_LINKS)) {
                     Files.createDirectories(target)
-                } else {
+                } else if (Files.isRegularFile(src, LinkOption.NOFOLLOW_LINKS)) {
                     Files.createDirectories(target.parent)
                     Files.copy(src, target, StandardCopyOption.REPLACE_EXISTING)
                 }
@@ -228,7 +251,7 @@ object ClaudeSessionSearchEngine {
 
         val allDirs = try {
             Files.list(rootDir).use { stream ->
-                stream.filter { Files.isDirectory(it) }.toList()
+                stream.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }.toList()
             }
         } catch (_: Exception) {
             emptyList()
@@ -253,13 +276,15 @@ object ClaudeSessionSearchEngine {
                     stream
                         .filter { path ->
                             val name = path.fileName?.toString() ?: return@filter false
-                            name.endsWith(".jsonl") && !name.startsWith("agent-") && Files.isRegularFile(path)
+                            name.endsWith(".jsonl") && !name.startsWith("agent-") &&
+                                Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                         }
                         .forEach { file ->
-                            val mtime = runCatching { Files.getLastModifiedTime(file).toMillis() }.getOrDefault(0L)
+                            val mtime = runCatching { Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis() }.getOrDefault(0L)
                             if (cutoffMs != null && mtime < cutoffMs) return@forEach
 
-                            val sessionId = file.fileName.toString().removeSuffix(".jsonl")
+                            val stem = file.fileName.toString().removeSuffix(".jsonl")
+                            val sessionId = ClaudeCliLocator.normalizeResumeId(stem) ?: return@forEach
                             val existing = out[sessionId]
                             if (existing == null || (existing.isArchived && !isArchived)) {
                                 out[sessionId] = CandidateFile(sessionId, file, mtime, isArchived)
@@ -294,7 +319,7 @@ object ClaudeSessionSearchEngine {
             cleanPromptTitle(HookPayloadParser.extractStringField(line, "summary"))?.let { out.summary = it }
         }
         if (out.slug == null && line.contains("\"slug\"")) {
-            HookPayloadParser.extractStringField(line, "slug")?.takeIf { it.isNotBlank() }?.let { out.slug = it }
+            cleanPromptTitle(HookPayloadParser.extractStringField(line, "slug"))?.let { out.slug = it }
         }
     }
 
@@ -332,7 +357,8 @@ object ClaudeSessionSearchEngine {
         candidate: CandidateFile,
         terms: List<String>,
         closedAtEpochMs: Long? = null,
-        pluginTitle: String? = null
+        pluginTitle: String? = null,
+        isCancelled: () -> Boolean = { false }
     ): SearchHit? {
         var firstPrompt: String? = null
         var cwd: String? = null
@@ -347,8 +373,10 @@ object ClaudeSessionSearchEngine {
         try {
             openLenientUtf8Reader(candidate.path).use { reader ->
                 var linesScannedForEmptyQuery = 0
+                var lineIndex = 0
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    if ((lineIndex++ and 63) == 0 && isCancelled()) return null
+                    val line = BoundedLineReader.readLine(reader) ?: break
 
                     extractClaudeTitleFieldsFromLine(line, claudeTitles)
 

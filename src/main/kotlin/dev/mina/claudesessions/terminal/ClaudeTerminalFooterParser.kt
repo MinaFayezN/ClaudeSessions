@@ -40,6 +40,7 @@ object ClaudeTerminalFooterParser {
         }
     }
 
+    private const val MAX_PARSED_COUNT = 999
     private val MONITOR_REGEX = Regex("""\b(\d+)\s+monitors?\b""", RegexOption.IGNORE_CASE)
     private val AGENT_REGEX = Regex("""\b(\d+)\s+(?:(?:local|remote|background)\s+)?(?:sub)?agents?\b""", RegexOption.IGNORE_CASE)
     private val CRON_REGEX = Regex("""\b(\d+)\s+(?:crons?|cron\s+jobs?|scheduled\s+tasks?|recurring\s+tasks?)\b""", RegexOption.IGNORE_CASE)
@@ -64,19 +65,19 @@ object ClaudeTerminalFooterParser {
             if (line.isEmpty()) continue
             if (!looksLikeClaudeFooterLine(line)) continue
 
-            MONITOR_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { count ->
+            MONITOR_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, MAX_PARSED_COUNT)?.let { count ->
                 monitors = maxOf(monitors, count)
             }
-            AGENT_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { count ->
+            AGENT_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, MAX_PARSED_COUNT)?.let { count ->
                 agents = maxOf(agents, count)
             }
-            CRON_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { count ->
+            CRON_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, MAX_PARSED_COUNT)?.let { count ->
                 crons = maxOf(crons, count)
             }
-            SHELL_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { count ->
+            SHELL_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, MAX_PARSED_COUNT)?.let { count ->
                 shells = maxOf(shells, count)
             }
-            GENERIC_TASK_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { count ->
+            GENERIC_TASK_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, MAX_PARSED_COUNT)?.let { count ->
                 genericTasks = maxOf(genericTasks, count)
             }
 

@@ -221,20 +221,32 @@ class ClaudeSessionsPanel(
     fun openSessionSearch(anchor: JComponent? = null) {
         val effectiveAnchor = anchor ?: headerBar.searchAnchorComponent()
         SessionSearchPopup.show(project, effectiveAnchor, recentMode = false) { hit ->
-            if (hit.isArchived) {
-                ClaudeSessionSearchEngine.restoreArchivedSessionIfNeeded(hit)
-            }
-            startNewSession(resumeTargetId = hit.sessionId)
+            resumeSearchHit(hit)
         }
     }
 
     fun openRecentSessions(anchor: JComponent? = null) {
         val effectiveAnchor = anchor ?: headerBar.recentAnchorComponent()
         SessionSearchPopup.show(project, effectiveAnchor, recentMode = true) { hit ->
-            if (hit.isArchived) {
-                ClaudeSessionSearchEngine.restoreArchivedSessionIfNeeded(hit)
-            }
+            resumeSearchHit(hit)
+        }
+    }
+
+    private fun resumeSearchHit(hit: ClaudeSessionSearchEngine.SearchHit) {
+        if (!hit.isArchived) {
             startNewSession(resumeTargetId = hit.sessionId)
+            return
+        }
+        com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService().execute {
+            val restored = ClaudeSessionSearchEngine.restoreArchivedSessionIfNeeded(hit)
+            SwingUtilities.invokeLater {
+                if (project.isDisposed) return@invokeLater
+                if (restored) {
+                    startNewSession(resumeTargetId = hit.sessionId)
+                } else {
+                    showErrorCard(createStartErrorPanel("Unable to restore archived session ${hit.sessionId}."))
+                }
+            }
         }
     }
 

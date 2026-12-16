@@ -15,56 +15,81 @@ import com.sun.net.httpserver.HttpServer
 import dev.mina.claudesessions.model.ClaudeHookEvent
 import dev.mina.claudesessions.model.ClaudeHookEventType
 import dev.mina.claudesessions.model.HookPayloadParser
+import dev.mina.claudesessions.settings.ClaudeCliLocator
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
- * Ephemeral localhost-only HTTP server that receives deterministic lifecycle hook callbacks
- * from Claude Code sessions launched with `--settings <temp-file>`.
+ * Embedded localhost-only HTTP server that receives Claude Code lifecycle hook callbacks
+ * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Notification`, `Stop`, `SessionEnd`).
  *
- * Security & reliability guarantees:
- * - Binds strictly to `127.0.0.1` on an OS-assigned ephemeral port (`0`).
- * - Requires a per-server 256-bit random Bearer token verified in constant time.
- * - Uses a single-threaded executor so hook events are processed strictly in arrival order.
- * - Writes temporary hook settings files with `0600` POSIX permissions and cleans them up
- *   on session close, disposal, and startup sweep of stale files.
+ * Security invariants:
+ * - Binds strictly to IPv4 `127.0.0.1` on an OS-assigned ephemeral port (`0`).
+ * - Issues a distinct 256-bit `SecureRandom` Bearer token per `(sessionId, generation)` verified in constant time.
+ * - Enforces exact path `/hook`, single `Host: 127.0.0.1:<port>`, no `Origin` header, `POST`-only,
+ *   bounded request body (64 KB), and a 5-second read watchdog before dispatching to an ordered event queue.
+ * - Creates temporary hook settings files atomically with `0600` POSIX permissions when supported
+ *   and cleans them up on session close, disposal, and symlink-safe stale-file sweep.
  */
 class HookCallbackServer(
     private val onEvent: (ClaudeHookEvent) -> Unit
 ) : Disposable {
 
     private val logger = Logger.getInstance(HookCallbackServer::class.java)
-    private val authToken: String = generateToken()
-    private val expectedAuthHeader: ByteArray = "Bearer $authToken".toByteArray(StandardCharsets.UTF_8)
+    private val lifecycleLock = Any()
+    private val sessionTokens = ConcurrentHashMap<String, ByteArray>()
+    private val tempFileToTokenKey = ConcurrentHashMap<Path, String>()
     private val tempFiles = ConcurrentHashMap.newKeySet<Path>()
 
     @Volatile
     private var isDisposed = false
 
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ClaudeSessions-HookServer").apply { isDaemon = true }
+    private val httpExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        2,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        { runnable -> Thread(runnable, "ClaudeSessions-HookHttp").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
+
+    private val eventDispatcher: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ClaudeSessions-HookDispatch").apply { isDaemon = true }
+    }
+
+    private val readWatchdog: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "ClaudeSessions-HookWatchdog").apply { isDaemon = true }
     }
 
     private val server: HttpServer = HttpServer.create(
-        InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
+        InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), 0),
         32
     ).apply {
         createContext(HOOK_PATH) { exchange -> handleHookExchange(exchange) }
-        executor = this@HookCallbackServer.executor
+        executor = this@HookCallbackServer.httpExecutor
         start()
     }
 
@@ -80,17 +105,33 @@ class HookCallbackServer(
      * events to this loopback server without modifying `~/.claude/settings.json` or the project.
      */
     fun createHookSettingsFile(sessionId: String, generation: Int): Path {
-        val json = buildHookSettingsJson(sessionId, generation)
-        val file = Files.createTempFile(TEMP_FILE_PREFIX, TEMP_FILE_SUFFIX)
-        trySetOwnerOnlyPermissions(file)
-        Files.writeString(file, json, StandardCharsets.UTF_8)
-        tempFiles.add(file)
-        return file
+        require(sessionId.isNotBlank() && !sessionId.contains(':') && ClaudeCliLocator.SAFE_RESUME_ID_REGEX.matches(sessionId)) {
+            "Invalid sessionId for hook settings"
+        }
+        require(generation > 0) { "Generation must be positive" }
+
+        synchronized(lifecycleLock) {
+            if (isDisposed) throw IllegalStateException("HookCallbackServer is disposed")
+            val tokenKey = tokenKey(sessionId, generation)
+            val token = generateToken()
+            val expectedHeaderBytes = "Bearer $token".toByteArray(StandardCharsets.UTF_8)
+            sessionTokens.put(tokenKey, expectedHeaderBytes)?.fill(0)
+
+            val json = buildHookSettingsJson(sessionId, generation, token)
+            val file = createOwnerOnlyTempFile()
+            Files.writeString(file, json, StandardCharsets.UTF_8)
+            tempFiles.add(file)
+            tempFileToTokenKey[file] = tokenKey
+            return file
+        }
     }
 
     fun deleteTempFile(path: Path?) {
         if (path == null) return
         tempFiles.remove(path)
+        tempFileToTokenKey.remove(path)?.let { key ->
+            sessionTokens.remove(key)?.fill(0)
+        }
         try {
             Files.deleteIfExists(path)
         } catch (e: IOException) {
@@ -98,7 +139,7 @@ class HookCallbackServer(
         }
     }
 
-    internal fun buildHookSettingsJson(sessionId: String, generation: Int): String {
+    internal fun buildHookSettingsJson(sessionId: String, generation: Int, token: String): String {
         val events = listOf(
             ClaudeHookEventType.USER_PROMPT_SUBMIT,
             ClaudeHookEventType.PRE_TOOL_USE,
@@ -125,7 +166,7 @@ class HookCallbackServer(
             |            "url": "$url",
             |            "timeout": 5,
             |            "headers": {
-            |              "Authorization": "Bearer $authToken"
+            |              "Authorization": "Bearer $token"
             |            }
             |          }
             |        ]
@@ -138,107 +179,201 @@ class HookCallbackServer(
     }
 
     private fun handleHookExchange(exchange: HttpExchange) {
+        var responseSent = false
         try {
             if (isDisposed) {
                 sendResponse(exchange, 503, "{}")
+                responseSent = true
                 return
             }
 
             if (!"POST".equals(exchange.requestMethod, ignoreCase = true)) {
                 sendResponse(exchange, 405, "{}")
+                responseSent = true
                 return
             }
 
+            if (exchange.requestURI.path != HOOK_PATH) {
+                sendResponse(exchange, 404, "{}")
+                responseSent = true
+                return
+            }
+
+            if (!exchange.requestHeaders["Origin"].isNullOrEmpty()) {
+                sendResponse(exchange, 403, "{}")
+                responseSent = true
+                return
+            }
+
+            val hostHeader = exchange.requestHeaders["Host"]?.singleOrNull()
+            if (hostHeader != "127.0.0.1:$port") {
+                sendResponse(exchange, 403, "{}")
+                responseSent = true
+                return
+            }
+
+            val params = try {
+                parseQueryParams(exchange.requestURI.rawQuery)
+            } catch (_: IllegalArgumentException) {
+                sendResponse(exchange, 400, "{}")
+                responseSent = true
+                return
+            }
+
+            val sessionId = params["session"]
+            val generation = params["gen"]?.toIntOrNull()
+            if (sessionId.isNullOrBlank() || sessionId.contains(':') || generation == null || generation <= 0) {
+                sendResponse(exchange, 400, "{}")
+                responseSent = true
+                return
+            }
+
+            val expectedAuthHeader = sessionTokens[tokenKey(sessionId, generation)]
             val authHeader = exchange.requestHeaders.getFirst("Authorization")
             val providedBytes = authHeader?.toByteArray(StandardCharsets.UTF_8) ?: ByteArray(0)
-            if (!MessageDigest.isEqual(expectedAuthHeader, providedBytes)) {
+            if (expectedAuthHeader == null || !MessageDigest.isEqual(expectedAuthHeader, providedBytes)) {
                 sendResponse(exchange, 401, "{}")
+                responseSent = true
                 return
             }
 
-            val params = parseQueryParams(exchange.requestURI.rawQuery)
-            val sessionId = params["session"]
-            val generation = params["gen"]?.toIntOrNull() ?: 1
-            val eventType = ClaudeHookEventType.fromWireName(params["event"])
+            val contentLengthHeaders = exchange.requestHeaders["Content-Length"]
+            if (!contentLengthHeaders.isNullOrEmpty()) {
+                if (contentLengthHeaders.size != 1) {
+                    sendResponse(exchange, 400, "{}")
+                    responseSent = true
+                    return
+                }
+                val contentLength = contentLengthHeaders[0].trim().toLongOrNull()
+                if (contentLength == null || contentLength < 0L) {
+                    sendResponse(exchange, 400, "{}")
+                    responseSent = true
+                    return
+                }
+                if (contentLength > MAX_BODY_BYTES) {
+                    sendResponse(exchange, 413, "{}")
+                    responseSent = true
+                    return
+                }
+            }
 
-            val body = readBoundedBody(exchange)
+            val body = readBoundedBodyWithWatchdog(exchange)
+            if (body == null) {
+                sendResponse(exchange, 413, "{}")
+                responseSent = true
+                return
+            }
 
-            // Respond immediately so Claude Code never stalls waiting on UI updates.
+            // Respond immediately so Claude Code never stalls waiting on UI/process scans.
             sendResponse(exchange, 200, "{}")
+            responseSent = true
 
-            if (!sessionId.isNullOrBlank() && eventType != ClaudeHookEventType.UNKNOWN) {
-                val notificationType = HookPayloadParser.extractStringField(body, "notification_type")
-                val detail = HookPayloadParser.extractStringField(body, "tool_name")
-                    ?: HookPayloadParser.extractStringField(body, "agent_type")
-                    ?: HookPayloadParser.extractStringField(body, "message")
-                    ?: HookPayloadParser.extractStringField(body, "title")
-                val isBackground = HookPayloadParser.extractBooleanField(body, "run_in_background") == true
-
-                onEvent(
-                    ClaudeHookEvent(
-                        sessionId = sessionId,
-                        generation = generation,
-                        type = eventType,
-                        notificationType = notificationType,
-                        detail = detail,
-                        isBackground = isBackground
-                    )
+            val eventType = ClaudeHookEventType.fromWireName(params["event"])
+            if (eventType != ClaudeHookEventType.UNKNOWN && !isDisposed) {
+                val parsed = HookPayloadParser.parseHookPayload(body)
+                val event = ClaudeHookEvent(
+                    sessionId = sessionId,
+                    generation = generation,
+                    type = eventType,
+                    notificationType = parsed.notificationType,
+                    detail = parsed.detail,
+                    isBackground = parsed.isBackground
                 )
+                try {
+                    eventDispatcher.execute {
+                        if (!isDisposed) {
+                            try {
+                                onEvent(event)
+                            } catch (e: Exception) {
+                                logger.debug("Error dispatching Claude hook event", e)
+                            }
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // Server is shutting down
+                }
             }
         } catch (e: Exception) {
             logger.debug("Error handling Claude hook callback", e)
-            try {
-                sendResponse(exchange, 500, "{}")
-            } catch (_: Exception) {
-                // Ignore secondary send errors
+            if (!responseSent) {
+                try {
+                    sendResponse(exchange, 500, "{}")
+                } catch (_: Exception) {
+                    // Ignore secondary send errors
+                }
             }
         } finally {
             exchange.close()
         }
     }
 
-    private fun readBoundedBody(exchange: HttpExchange): String {
+    /**
+     * Reads the request body in small chunks up to [MAX_BODY_BYTES], returning `null` if the
+     * client sends more than [MAX_BODY_BYTES]. A scheduled watchdog closes stalled exchanges.
+     */
+    private fun readBoundedBodyWithWatchdog(exchange: HttpExchange): String? {
         val stream = exchange.requestBody ?: return ""
-        val buffer = ByteArray(MAX_BODY_BYTES)
-        var offset = 0
-        while (offset < MAX_BODY_BYTES) {
-            val read = stream.read(buffer, offset, MAX_BODY_BYTES - offset)
-            if (read <= 0) break
-            offset += read
+        val watchdogTask = readWatchdog.schedule(
+            {
+                try {
+                    exchange.close()
+                } catch (_: Exception) {
+                }
+            },
+            READ_TIMEOUT_MS,
+            TimeUnit.MILLISECONDS
+        )
+        try {
+            val out = ByteArrayOutputStream(1024)
+            val chunk = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val read = stream.read(chunk)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_BODY_BYTES) {
+                    return null
+                }
+                out.write(chunk, 0, read)
+            }
+            return out.toString(StandardCharsets.UTF_8)
+        } finally {
+            watchdogTask.cancel(false)
         }
-        return String(buffer, 0, offset, StandardCharsets.UTF_8)
     }
 
     private fun sendResponse(exchange: HttpExchange, statusCode: Int, body: String) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
         exchange.responseHeaders.set("Content-Type", "application/json")
+        exchange.responseHeaders.set("Connection", "close")
         exchange.sendResponseHeaders(statusCode, bytes.size.toLong())
         exchange.responseBody.use { it.write(bytes) }
     }
 
-    private fun trySetOwnerOnlyPermissions(path: Path) {
-        try {
-            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
-        } catch (_: UnsupportedOperationException) {
-            // Non-POSIX filesystem (e.g. Windows)
-        } catch (e: IOException) {
-            logger.debug("Could not tighten permissions on $path", e)
+    private fun createOwnerOnlyTempFile(): Path {
+        val supportsPosix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+        return if (supportsPosix) {
+            val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+            Files.createTempFile(TEMP_FILE_PREFIX, TEMP_FILE_SUFFIX, attrs)
+        } else {
+            Files.createTempFile(TEMP_FILE_PREFIX, TEMP_FILE_SUFFIX)
         }
     }
 
-    private fun sweepStaleTempFiles() {
+    internal fun sweepStaleTempFiles(tmpDir: Path = Path.of(System.getProperty("java.io.tmpdir"))) {
         try {
-            val tmpDir = Path.of(System.getProperty("java.io.tmpdir"))
             val cutoff = Instant.now().minus(Duration.ofHours(24))
             Files.list(tmpDir).use { stream ->
                 stream
                     .filter { path ->
                         val name = path.fileName?.toString() ?: return@filter false
-                        name.startsWith(TEMP_FILE_PREFIX) && name.endsWith(TEMP_FILE_SUFFIX)
+                        name.startsWith(TEMP_FILE_PREFIX) &&
+                            name.endsWith(TEMP_FILE_SUFFIX) &&
+                            Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                     }
                     .forEach { path ->
                         try {
-                            val modified = Files.getLastModifiedTime(path).toInstant()
+                            val modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toInstant()
                             if (modified.isBefore(cutoff)) {
                                 Files.deleteIfExists(path)
                             }
@@ -253,16 +388,25 @@ class HookCallbackServer(
     }
 
     override fun dispose() {
-        isDisposed = true
+        val filesToDelete: List<Path>
+        synchronized(lifecycleLock) {
+            if (isDisposed) return
+            isDisposed = true
+            filesToDelete = tempFiles.toList()
+            tempFiles.clear()
+            tempFileToTokenKey.clear()
+            sessionTokens.values.forEach { it.fill(0) }
+            sessionTokens.clear()
+        }
         try {
             server.stop(0)
         } catch (e: Exception) {
             logger.debug("Error stopping hook callback server", e)
         }
-        executor.shutdownNow()
-        val files = tempFiles.toList()
-        tempFiles.clear()
-        files.forEach { path ->
+        httpExecutor.shutdownNow()
+        eventDispatcher.shutdownNow()
+        readWatchdog.shutdownNow()
+        filesToDelete.forEach { path ->
             try {
                 Files.deleteIfExists(path)
             } catch (_: Exception) {
@@ -274,8 +418,11 @@ class HookCallbackServer(
     companion object {
         const val HOOK_PATH = "/hook"
         private const val MAX_BODY_BYTES = 64 * 1024
+        private const val READ_TIMEOUT_MS = 5_000L
         private const val TEMP_FILE_PREFIX = "claude-sessions-hook-"
         private const val TEMP_FILE_SUFFIX = ".json"
+
+        private fun tokenKey(sessionId: String, generation: Int): String = "$sessionId:$generation"
 
         private fun generateToken(): String {
             val bytes = ByteArray(32)
@@ -295,10 +442,6 @@ class HookCallbackServer(
                 result[key] = value
             }
             return result
-        }
-
-        private fun escapeJson(value: String): String {
-            return value.replace("\\", "\\\\").replace("\"", "\\\"")
         }
     }
 }

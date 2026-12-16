@@ -117,4 +117,109 @@ class HookCallbackServerTest {
         assertEquals("""Run "git status"\nnow""", HookPayloadParser.extractStringField(json, "message"))
         assertEquals(null, HookPayloadParser.extractStringField(json, "missing_key"))
     }
+
+    @Test
+    fun parseHookPayloadPreventsNestedToolInputShadowing() {
+        val json = """{"tool_input":{"tool_name":"SPOOFED","message":"evil","run_in_background":true},"tool_name":"Bash","notification_type":"idle_prompt"}"""
+        val parsed = HookPayloadParser.parseHookPayload(json)
+        assertEquals("Bash", parsed.detail)
+        assertEquals("idle_prompt", parsed.notificationType)
+        assertTrue(parsed.isBackground)
+    }
+
+    @Test
+    fun enforcesPerSessionTokenIsolationAndHttpSecurityHeaders() {
+        val received = CopyOnWriteArrayList<ClaudeHookEvent>()
+        val server = HookCallbackServer { received.add(it) }
+        try {
+            val fileA = server.createHookSettingsFile("sess-A", generation = 1)
+            val fileB = server.createHookSettingsFile("sess-B", generation = 1)
+            val tokenA = Regex(""""Authorization":\s*"Bearer ([0-9a-f]+)"""").find(Files.readString(fileA))!!.groupValues[1]
+            val tokenB = Regex(""""Authorization":\s*"Bearer ([0-9a-f]+)"""").find(Files.readString(fileB))!!.groupValues[1]
+            assertFalse("Distinct sessions must receive distinct Bearer tokens", tokenA == tokenB)
+
+            val client = HttpClient.newHttpClient()
+
+            // Cross-session token spoofing -> 401
+            val spoof = client.send(
+                HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}?session=sess-B&gen=1&event=Stop")
+                )
+                    .header("Authorization", "Bearer $tokenA")
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            )
+            assertEquals(401, spoof.statusCode())
+
+            // Origin header present -> 403
+            val withOrigin = client.send(
+                HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}?session=sess-A&gen=1&event=Stop")
+                )
+                    .header("Authorization", "Bearer $tokenA")
+                    .header("Origin", "https://evil.example")
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            )
+            assertEquals(403, withOrigin.statusCode())
+
+            // Prefix path /hook/extra -> 404
+            val extraPath = client.send(
+                HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}/extra?session=sess-A&gen=1&event=Stop")
+                )
+                    .header("Authorization", "Bearer $tokenA")
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            )
+            assertEquals(404, extraPath.statusCode())
+
+            // Oversized payload > 64 KB -> 413
+            val hugeBody = "x".repeat(70 * 1024)
+            val tooLarge = client.send(
+                HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}?session=sess-A&gen=1&event=Stop")
+                )
+                    .header("Authorization", "Bearer $tokenA")
+                    .POST(HttpRequest.BodyPublishers.ofString(hugeBody))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString()
+            )
+            assertEquals(413, tooLarge.statusCode())
+
+            // Malformed % encoding -> 400 (sent via raw socket since Java URI rejects %ZZ client-side)
+            java.net.Socket("127.0.0.1", server.port).use { socket ->
+                socket.soTimeout = 3000
+                val rawReq = "POST ${HookCallbackServer.HOOK_PATH}?session=%ZZ&gen=1&event=Stop HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:${server.port}\r\n" +
+                    "Authorization: Bearer $tokenA\r\n" +
+                    "Content-Length: 2\r\n\r\n{}"
+                socket.getOutputStream().write(rawReq.toByteArray())
+                socket.getOutputStream().flush()
+                val statusLine = socket.getInputStream().bufferedReader().readLine()
+                assertTrue("Expected 400 response, got: $statusLine", statusLine.contains("400"))
+            }
+
+            assertTrue("No rejected request should dispatch events", received.isEmpty())
+
+            // Symlink-safe sweep must not follow or delete symlinks
+            val sweepDir = Files.createTempDirectory("claude-hook-sweep")
+            try {
+                val target = sweepDir.resolve("victim.txt")
+                Files.writeString(target, "keep")
+                val link = sweepDir.resolve("claude-sessions-hook-evil.json")
+                Files.createSymbolicLink(link, target)
+                server.sweepStaleTempFiles(sweepDir)
+                assertTrue(Files.exists(target))
+                assertTrue(Files.isSymbolicLink(link))
+            } finally {
+                sweepDir.toFile().deleteRecursively()
+            }
+        } finally {
+            server.dispose()
+        }
+    }
 }

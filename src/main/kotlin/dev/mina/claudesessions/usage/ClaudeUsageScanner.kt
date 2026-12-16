@@ -10,11 +10,13 @@ package dev.mina.claudesessions.usage
 
 import com.intellij.openapi.diagnostic.Logger
 import dev.mina.claudesessions.model.HookPayloadParser
+import dev.mina.claudesessions.search.BoundedLineReader
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.time.Instant
 import java.time.LocalDate
@@ -90,11 +92,11 @@ object ClaudeUsageScanner {
                 stream
                     .filter { path ->
                         path.fileName?.toString()?.endsWith(".jsonl") == true &&
-                            Files.isRegularFile(path)
+                            Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
                     }
                     .forEach { file ->
                         try {
-                            val modified = Files.getLastModifiedTime(file).toInstant()
+                            val modified = Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant()
                             if (modified.isBefore(monthStartInstant)) return@forEach
                             anyFileFound = true
                             parseTranscriptFile(file, currentMonth, zoneId, recordsByMsgId)
@@ -159,10 +161,10 @@ object ClaudeUsageScanner {
         val decoder = StandardCharsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
-        BufferedReader(InputStreamReader(Files.newInputStream(file), decoder), 16 * 1024).use { reader ->
+        BufferedReader(InputStreamReader(Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), decoder), 16 * 1024).use { reader ->
             var lineNum = 0
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = BoundedLineReader.readLine(reader) ?: break
                 lineNum++
                 if (!line.contains("\"usage\"")) continue
 

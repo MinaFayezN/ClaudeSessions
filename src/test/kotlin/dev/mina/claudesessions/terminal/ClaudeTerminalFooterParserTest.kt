@@ -55,4 +55,12 @@ class ClaudeTerminalFooterParserTest {
         val empty = ClaudeTerminalFooterParser.parse(listOf("❯ ", "? for shortcuts"))
         assertTrue(empty.isEmpty)
     }
+
+    @Test
+    fun clampsAdversarialOverflowCounts() {
+        val parsed = ClaudeTerminalFooterParser.parse(listOf("2147483647 monitors · 999999 shells · ↓ to manage"))
+        assertEquals(999, parsed.monitors)
+        assertEquals(999, parsed.shells)
+        assertEquals(1998, parsed.total)
+    }
 }

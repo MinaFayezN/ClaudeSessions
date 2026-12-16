@@ -297,9 +297,11 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
     fun testEndToEndLoopbackHookServerDrivesSessionManagerAndPanel() {
         val manager = ClaudeSessionManager.getInstance(project)
         val panel = ClaudeSessionsPanel(project, toolWindow = null)
+        val dispatched = java.util.concurrent.CountDownLatch(3)
         val server = HookCallbackServer { event ->
             SwingUtilities.invokeLater {
                 manager.dispatchHookEventForTesting(event)
+                dispatched.countDown()
             }
         }
         try {
@@ -308,11 +310,11 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
             manager.registerTestSession(s1, select = true)
             manager.registerTestSession(s2, select = false)
 
-            val settingsPath = server.createHookSettingsFile("e2e-1", generation = 1)
-            val json = Files.readString(settingsPath)
-            val token = Regex(""""Authorization":\s*"Bearer ([0-9a-f]+)"""").find(json)!!.groupValues[1]
+            val tokenRegex = Regex(""""Authorization":\s*"Bearer ([0-9a-f]+)"""")
+            val token1 = tokenRegex.find(Files.readString(server.createHookSettingsFile("e2e-1", generation = 1)))!!.groupValues[1]
+            val token2 = tokenRegex.find(Files.readString(server.createHookSettingsFile("e2e-2", generation = 1)))!!.groupValues[1]
 
-            fun postHook(sessionId: String, eventParam: String, body: String): Int {
+            fun postHook(sessionId: String, token: String, eventParam: String, body: String): Int {
                 val url = URI("http://127.0.0.1:${server.port}${HookCallbackServer.HOOK_PATH}?session=$sessionId&gen=1&event=$eventParam").toURL()
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
@@ -327,13 +329,18 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
             }
 
             // 1. Background session receives UserPromptSubmit then Stop -> UNREAD_RESULT
-            assertEquals(200, postHook("e2e-2", "UserPromptSubmit", """{"hook_event_name":"UserPromptSubmit"}"""))
-            assertEquals(200, postHook("e2e-2", "Stop", """{"hook_event_name":"Stop"}"""))
+            assertEquals(200, postHook("e2e-2", token2, "UserPromptSubmit", """{"hook_event_name":"UserPromptSubmit"}"""))
+            assertEquals(200, postHook("e2e-2", token2, "Stop", """{"hook_event_name":"Stop"}"""))
             // 2. Active session requests permission -> WAITING_FOR_ACTION
-            assertEquals(200, postHook("e2e-1", "PermissionRequest", """{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"""))
+            assertEquals(200, postHook("e2e-1", token1, "PermissionRequest", """{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"""))
 
-            // Flush EDT queue (runs on EDT in BasePlatformTestCase, so dispatch pending events via UIUtil)
-            com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+            // Pump EDT until all 3 async hook dispatches have been applied
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (dispatched.count > 0 && System.currentTimeMillis() < deadline) {
+                com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+                if (dispatched.count > 0) Thread.sleep(10)
+            }
+            assertEquals(0L, dispatched.count)
             assertEquals(SessionStatus.WAITING_FOR_ACTION, s1.status)
             assertEquals(SessionStatus.UNREAD_RESULT, s2.status)
             assertEquals(2, manager.attentionSummary().totalAttentionCount)

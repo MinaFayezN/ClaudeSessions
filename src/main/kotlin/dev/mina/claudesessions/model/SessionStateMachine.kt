@@ -99,7 +99,7 @@ class SessionStateMachine(
         get() = synchronized(lock) { computeBackgroundCountsLocked().total }
 
     val hasBackgroundWork: Boolean
-        get() = backgroundWorkCount > 0 && status != SessionStatus.EXITED
+        get() = backgroundWorkCount > 0
 
     fun snapshot(): Snapshot = synchronized(lock) {
         val bg = computeBackgroundCountsLocked()

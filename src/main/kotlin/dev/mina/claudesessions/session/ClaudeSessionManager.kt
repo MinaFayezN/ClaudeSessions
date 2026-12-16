@@ -8,14 +8,17 @@
  */
 package dev.mina.claudesessions.session
 
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.wm.WindowManager
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.mina.claudesessions.hooks.HookCallbackServer
@@ -114,6 +117,16 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         initialCustomName: String? = null
     ): CreateSessionResult {
         if (isDisposed) return CreateSessionResult.StartFailed("Project is closing")
+        if (!isProjectTrusted(project)) {
+            return CreateSessionResult.StartFailed(UNTRUSTED_PROJECT_MESSAGE)
+        }
+
+        val normalizedResume = if (resumeTargetId != null) {
+            ClaudeCliLocator.normalizeResumeId(resumeTargetId)
+                ?: return CreateSessionResult.StartFailed("Invalid Claude session ID")
+        } else {
+            null
+        }
 
         val settings = ClaudeSessionsSettings.getInstance(project)
         val resolution = ClaudeCliLocator.resolve(configuredPath = settings.claudeExecutablePath)
@@ -121,11 +134,11 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             ?: return CreateSessionResult.CliNotFound(resolution.searchedLocations)
 
         val workingDir = resolveWorkingDirectory(settings)
+            ?: return CreateSessionResult.StartFailed("Unable to determine a valid working directory")
         val extraArgs = ClaudeCliLocator.parseCommandArguments(settings.extraArguments)
         val extraEnv = ClaudeSessionsSettings.parseEnvironmentVariables(settings.environmentVariables)
         val server = getOrCreateHookServer()
 
-        val normalizedResume = ClaudeCliLocator.normalizeResumeId(resumeTargetId)
         val defaultTitle = if (normalizedResume != null) {
             val shortId = if (normalizedResume.length > 14) {
                 normalizedResume.substring(0, 13) + "…"
@@ -161,8 +174,19 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
                 onTitleChanged = { notifyListenersOnEdt() },
                 onFocusGained = { onTerminalFocusGained(session.id) }
             )
-            sessionsList.add(session)
-            activeSessionId = session.id
+            val added = synchronized(sessionsMutationLock) {
+                if (isDisposed) {
+                    false
+                } else {
+                    sessionsList.add(session)
+                    activeSessionId = session.id
+                    true
+                }
+            }
+            if (!added) {
+                Disposer.dispose(session)
+                return CreateSessionResult.StartFailed("Project is closing")
+            }
             notifyListenersOnEdt()
             CreateSessionResult.Created(session)
         } catch (e: Exception) {
@@ -186,6 +210,9 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
 
     fun restartSession(sessionId: String): CreateSessionResult {
         if (isDisposed) return CreateSessionResult.StartFailed("Project is closing")
+        if (!isProjectTrusted(project)) {
+            return CreateSessionResult.StartFailed(UNTRUSTED_PROJECT_MESSAGE)
+        }
         val session = sessionsList.firstOrNull { it.id == sessionId }
             ?: return CreateSessionResult.StartFailed("Session not found")
 
@@ -195,6 +222,7 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             ?: return CreateSessionResult.CliNotFound(resolution.searchedLocations)
 
         val workingDir = resolveWorkingDirectory(settings)
+            ?: return CreateSessionResult.StartFailed("Unable to determine a valid working directory")
         val extraArgs = ClaudeCliLocator.parseCommandArguments(settings.extraArguments)
         val extraEnv = ClaudeSessionsSettings.parseEnvironmentVariables(settings.environmentVariables)
         val server = getOrCreateHookServer()
@@ -218,6 +246,8 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
             CreateSessionResult.Created(session)
         } catch (e: Exception) {
             logger.warn("Failed to restart Claude Code session", e)
+            session.stateMachine.onProcessExited(-1, nextGeneration)
+            notifyListenersOnEdt()
             CreateSessionResult.StartFailed(e.message ?: "Unable to restart Claude Code process")
         }
     }
@@ -317,7 +347,8 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
      * immediately upon opening; [PinMode.PERMANENT] pins remain saved for future launches.
      */
     fun restorePinnedSessionsOnStartup(): Int {
-        if (isDisposed || !startupPinsRestored.compareAndSet(false, true)) return 0
+        if (isDisposed || !isProjectTrusted(project)) return 0
+        if (!startupPinsRestored.compareAndSet(false, true)) return 0
         val settings = ClaudeSessionsSettings.getInstance(project)
         val pinned = settings.consumePinnedSessionsForStartup()
         if (pinned.isEmpty()) return 0
@@ -470,14 +501,24 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
 
     private fun pollBackgroundWorkAcrossSessions() {
         if (isDisposed) return
-        var anyChanged = false
-        for (session in sessionsList) {
-            if (session.pollLiveSignals()) {
-                anyChanged = true
+        try {
+            var anyChanged = false
+            for (session in sessionsList) {
+                try {
+                    if (session.pollLiveSignals()) {
+                        anyChanged = true
+                    }
+                } catch (t: Throwable) {
+                    if (t is ControlFlowException) throw t
+                    logger.debug("Error polling live signals for session ${session.id}", t)
+                }
             }
-        }
-        if (anyChanged && !isDisposed) {
-            notifyListenersOnEdt()
+            if (anyChanged && !isDisposed) {
+                notifyListenersOnEdt()
+            }
+        } catch (t: Throwable) {
+            if (t is ControlFlowException) throw t
+            logger.debug("Error during background session poll", t)
         }
     }
 
@@ -486,8 +527,7 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         if (!settings.notifyOnAttention) return
 
         val app = ApplicationManager.getApplication() ?: return
-        val sessionTitle = session.displayTitle
-        val detail = session.stateMachine.statusDetail?.let { " — $it" } ?: ""
+        val content = formatNotificationContent(session.displayTitle, session.stateMachine.statusDetail)
         app.invokeLater {
             if (isDisposed || project.isDisposed) return@invokeLater
             try {
@@ -497,7 +537,7 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
                     SessionStatus.UNREAD_RESULT -> "Claude result ready"
                     else -> return@invokeLater
                 }
-                group.createNotification(title, "$sessionTitle$detail", NotificationType.INFORMATION)
+                group.createNotification(title, content, NotificationType.INFORMATION)
                     .notify(project)
             } catch (e: Exception) {
                 logger.debug("Unable to show attention notification", e)
@@ -518,8 +558,10 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
     }
 
     private fun getOrCreateHookServer(): HookCallbackServer {
+        if (isDisposed) throw IllegalStateException("Project is closing")
         hookServer?.let { return it }
         synchronized(hookServerLock) {
+            if (isDisposed) throw IllegalStateException("Project is closing")
             hookServer?.let { return it }
             val created = HookCallbackServer { event -> handleHookEvent(event) }
             hookServer = created
@@ -527,12 +569,13 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
         }
     }
 
-    private fun resolveWorkingDirectory(settings: ClaudeSessionsSettings): Path {
+    private fun resolveWorkingDirectory(settings: ClaudeSessionsSettings): Path? {
+        val userHome = System.getProperty("user.home", "")
         val configured = settings.workingDirectory.trim()
         if (configured.isNotEmpty()) {
-            val expanded = ClaudeCliLocator.expandTilde(configured, System.getProperty("user.home", ""))
+            val expanded = ClaudeCliLocator.expandTilde(configured, userHome)
             val path = runCatching { Path.of(expanded) }.getOrNull()
-            if (path != null && Files.isDirectory(path)) {
+            if (path != null && path.isAbsolute && Files.isDirectory(path)) {
                 return path
             }
         }
@@ -543,7 +586,13 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
                 return path
             }
         }
-        return Path.of(System.getProperty("user.home", "."))
+        if (userHome.isNotBlank()) {
+            val homePath = runCatching { Path.of(userHome) }.getOrNull()
+            if (homePath != null && Files.isDirectory(homePath)) {
+                return homePath
+            }
+        }
+        return null
     }
 
     private fun notifyListenersOnEdt() {
@@ -571,11 +620,15 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
-        isDisposed = true
-        backgroundPollFuture.cancel(false)
-        listeners.clear()
-        val toDispose = sessionsList.toList()
-        sessionsList.clear()
+        val toDispose = synchronized(sessionsMutationLock) {
+            isDisposed = true
+            backgroundPollFuture.cancel(false)
+            listeners.clear()
+            val copy = sessionsList.toList()
+            sessionsList.clear()
+            activeSessionId = null
+            copy
+        }
         toDispose.forEach { session ->
             try { Disposer.dispose(session) } catch (_: Exception) {}
         }
@@ -589,8 +642,21 @@ class ClaudeSessionManager(private val project: Project) : Disposable {
 
     companion object {
         const val NOTIFICATION_GROUP_ID = "Claude Sessions"
+        const val UNTRUSTED_PROJECT_MESSAGE =
+            "Project is not trusted. Trust this project in IntelliJ IDEA to start Claude Code sessions."
 
         fun getInstance(project: Project): ClaudeSessionManager =
             project.getService(ClaudeSessionManager::class.java)
+
+        fun isProjectTrusted(project: Project): Boolean =
+            TrustedProjects.isProjectTrusted(project)
+
+        internal fun formatNotificationContent(sessionTitle: String, statusDetail: String?): String {
+            val escapedTitle = StringUtil.escapeXmlEntities(sessionTitle)
+            val escapedDetail = statusDetail?.takeIf { it.isNotBlank() }
+                ?.let { " — ${StringUtil.escapeXmlEntities(it)}" }
+                ?: ""
+            return "$escapedTitle$escapedDetail"
+        }
     }
 }

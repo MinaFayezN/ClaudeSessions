@@ -19,7 +19,16 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.RenderingHints
 import javax.swing.Icon
+import javax.swing.JComponent
 import kotlin.math.sin
+
+/**
+ * Disables Swing's automatic `<html>...` parsing on plain-text components rendering untrusted
+ * dynamic strings (OSC titles, hook details, transcript metadata, error messages).
+ */
+fun <T : JComponent> T.disableHtml(): T = apply {
+    putClientProperty("html.disable", true)
+}
 
 /**
  * Exact Stitch Design System (`Claude Sessions — Design System`) color tokens and vector icons

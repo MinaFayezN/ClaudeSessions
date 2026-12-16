@@ -39,14 +39,14 @@ object ClaudeCliLocator {
             val expanded = expandTilde(trimmedConfigured, userHome)
             searched.add(expanded)
             val candidate = runCatching { Path.of(expanded) }.getOrNull()
-            if (candidate != null && isValidExecutable(candidate, isWindows)) {
+            if (candidate != null && candidate.isAbsolute && isValidExecutable(candidate, isWindows)) {
                 return ResolutionResult(candidate.toAbsolutePath().toString(), searched)
             }
             return ResolutionResult(null, searched)
         }
 
         val binaryNames = if (isWindows) {
-            listOf("claude.exe", "claude.cmd", "claude.bat", "claude")
+            listOf("claude.exe", "claude.cmd", "claude.bat")
         } else {
             listOf("claude")
         }
@@ -54,12 +54,21 @@ object ClaudeCliLocator {
         val pathValue = getEnvCaseInsensitive(env, "PATH") ?: System.getenv("PATH") ?: ""
         val pathSeparator = if (isWindows) ';' else ':'
         val pathEntries = pathValue.split(pathSeparator)
-            .map { it.trim() }
+            .map { rawEntry ->
+                val trimmed = rawEntry.trim()
+                if (isWindows && trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+                    trimmed.substring(1, trimmed.length - 1).trim()
+                } else {
+                    trimmed
+                }
+            }
             .filter { it.isNotEmpty() }
 
         for (dir in pathEntries) {
+            val dirPath = runCatching { Path.of(dir) }.getOrNull() ?: continue
+            if (!dirPath.isAbsolute) continue
             for (name in binaryNames) {
-                val candidate = runCatching { Path.of(dir, name) }.getOrNull() ?: continue
+                val candidate = runCatching { dirPath.resolve(name) }.getOrNull() ?: continue
                 searched.add(candidate.toString())
                 if (isValidExecutable(candidate, isWindows)) {
                     return ResolutionResult(candidate.toAbsolutePath().toString(), searched)
@@ -99,8 +108,8 @@ object ClaudeCliLocator {
             }
             val appData = getEnvCaseInsensitive(env, "APPDATA") ?: System.getenv("APPDATA")
             if (!appData.isNullOrBlank()) {
-                list.add(Path.of(appData, "npm", "claude.cmd"))
                 list.add(Path.of(appData, "npm", "claude.exe"))
+                list.add(Path.of(appData, "npm", "claude.cmd"))
             }
             val localAppData = getEnvCaseInsensitive(env, "LOCALAPPDATA") ?: System.getenv("LOCALAPPDATA")
             if (!localAppData.isNullOrBlank()) {
@@ -191,9 +200,12 @@ object ClaudeCliLocator {
         return result
     }
 
+    internal val SAFE_RESUME_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$")
+
     /**
      * Normalizes user-entered resume input so both raw session IDs/names and pasted CLI commands
-     * like `claude --resume <id>` or `-r <id>` resolve cleanly to `<id>`.
+     * like `claude --resume <id>`, `--resume=<id>`, or `-r <id>` resolve cleanly to `<id>`.
+     * Enforces a strict safe-character allowlist to prevent argument and Windows `cmd.exe` injection.
      */
     fun normalizeResumeId(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -201,14 +213,26 @@ object ClaudeCliLocator {
         val tokens = parseCommandArguments(trimmed)
         if (tokens.isEmpty()) return null
 
-        val resumeFlagIdx = tokens.indexOfFirst { it == "--resume" || it == "-r" }
-        val extracted = when {
-            resumeFlagIdx >= 0 && resumeFlagIdx + 1 < tokens.size -> tokens[resumeFlagIdx + 1]
-            tokens.size == 1 && !tokens[0].startsWith("-") -> tokens[0]
-            else -> trimmed
-        }
-
+        val extracted = extractResumeToken(tokens) ?: return null
         val cleaned = extracted.trim()
-        return cleaned.takeIf { it.isNotEmpty() && !it.startsWith("-") }
+        return cleaned.takeIf { SAFE_RESUME_ID_REGEX.matches(it) }
+    }
+
+    private fun extractResumeToken(tokens: List<String>): String? {
+        for (i in tokens.indices) {
+            val token = tokens[i]
+            when {
+                token == "--resume" || token == "-r" -> {
+                    return tokens.getOrNull(i + 1)
+                }
+                token.startsWith("--resume=") -> {
+                    return token.substringAfter("--resume=")
+                }
+                token.startsWith("-r=") -> {
+                    return token.substringAfter("-r=")
+                }
+            }
+        }
+        return if (tokens.size == 1 && !tokens[0].startsWith("-")) tokens[0] else null
     }
 }

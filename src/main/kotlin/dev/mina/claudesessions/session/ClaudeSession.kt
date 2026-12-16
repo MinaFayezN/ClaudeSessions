@@ -24,6 +24,7 @@ import dev.mina.claudesessions.model.SessionStatus
 import dev.mina.claudesessions.settings.ClaudeSessionsSettings
 import dev.mina.claudesessions.terminal.ClaudeTerminalFooterParser
 import dev.mina.claudesessions.terminal.ClaudeTerminalSettingsProvider
+import dev.mina.claudesessions.terminal.OscTitleExtractor
 import dev.mina.claudesessions.terminal.SessionTtyConnector
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
@@ -132,23 +133,14 @@ class ClaudeSession(
             currentHookSettingsFile = hookSettingsFile
 
             val isWindows = SystemInfo.isWindows
-            val command = buildList {
-                if (isWindows && (executablePath.endsWith(".cmd", ignoreCase = true) || executablePath.endsWith(".bat", ignoreCase = true))) {
-                    add("cmd.exe")
-                    add("/c")
-                }
-                add(executablePath)
-                add("--settings")
-                add(hookSettingsFile.toAbsolutePath().toString())
-                if (!resumeTargetId.isNullOrBlank()) {
-                    add("--resume")
-                    add(resumeTargetId)
-                } else {
-                    add("--session-id")
-                    add(id)
-                }
-                addAll(extraArgs)
-            }
+            val command = buildCommandLine(
+                executablePath = executablePath,
+                hookSettingsFile = hookSettingsFile,
+                resumeTargetId = resumeTargetId,
+                sessionId = id,
+                extraArgs = extraArgs,
+                isWindows = isWindows
+            )
 
             val env = buildProcessEnvironment(extraEnv)
 
@@ -163,7 +155,13 @@ class ClaudeSession(
                 builder.setUseWinConPty(true)
                 builder.setWindowsAnsiColorEnabled(true)
             }
-            val process = builder.start()
+            val process = try {
+                builder.start()
+            } catch (e: Exception) {
+                hookServer.deleteTempFile(hookSettingsFile)
+                currentHookSettingsFile = null
+                throw e
+            }
 
             currentProcess = process
 
@@ -299,10 +297,12 @@ class ClaudeSession(
         val proc = currentProcess ?: return
         if (!proc.isAlive) return
         try {
-            val alive = proc.toHandle().descendants()
-                .filter { it.isAlive }
-                .map { it.pid() }
-                .toList()
+            val alive = proc.toHandle().descendants().use { stream ->
+                stream
+                    .filter { it.isAlive }
+                    .map { it.pid() }
+                    .toList()
+            }
             baselineDescendantPids.clear()
             baselineDescendantPids.addAll(alive)
             baselineCaptured = true
@@ -325,11 +325,13 @@ class ClaudeSession(
             return stateMachine.updateBackgroundProcessCount(0)
         }
         return try {
-            val currentAlive = proc.toHandle().descendants()
-                .filter { it.isAlive }
-                .map { it.pid() }
-                .toList()
-                .toSet()
+            val currentAlive = proc.toHandle().descendants().use { stream ->
+                stream
+                    .filter { it.isAlive }
+                    .map { it.pid() }
+                    .toList()
+                    .toSet()
+            }
             // Prune exited PIDs and add any newly surviving non-baseline PIDs
             trackedBackgroundPids.retainAll(currentAlive)
             for (pid in currentAlive) {
@@ -361,8 +363,9 @@ class ClaudeSession(
 
         // 1. Native ~/.claude/sessions/{pid}.json status & live session name
         val statusFile = ClaudeSessionStatusFileReader.readForPid(proc.pid())
-        if (statusFile?.name != null && customName.isNullOrBlank() && oscTitle != statusFile.name) {
-            oscTitle = statusFile.name
+        val sanitizedName = statusFile?.name?.let { OscTitleExtractor.sanitizeTitle(it) }
+        if (sanitizedName != null && customName.isNullOrBlank() && oscTitle != sanitizedName) {
+            oscTitle = sanitizedName
             changed = true
         }
 
@@ -417,15 +420,28 @@ class ClaudeSession(
     private fun terminateProcessTree(process: PtyProcess) {
         try {
             val handle = process.toHandle()
-            handle.descendants().forEach { descendant ->
-                try { descendant.destroy() } catch (_: Exception) {}
+            handle.descendants().use { stream ->
+                stream.forEach { descendant ->
+                    try { descendant.destroy() } catch (_: Exception) {}
+                }
             }
             try { process.destroy() } catch (_: Exception) {}
             if (process.isAlive) {
-                handle.descendants().forEach { descendant ->
-                    try { descendant.destroyForcibly() } catch (_: Exception) {}
+                com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService().execute {
+                    try {
+                        process.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (process.isAlive) {
+                            handle.descendants().use { stream ->
+                                stream.forEach { descendant ->
+                                    try { descendant.destroyForcibly() } catch (_: Exception) {}
+                                }
+                            }
+                            try { process.destroyForcibly() } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {
+                        try { process.destroyForcibly() } catch (_: Exception) {}
+                    }
                 }
-                try { process.destroyForcibly() } catch (_: Exception) {}
             }
         } catch (e: Exception) {
             logger.debug("Error terminating Claude process tree", e)
@@ -443,6 +459,52 @@ class ClaudeSession(
     }
 
     companion object {
+        private val CMD_META_CHARS = Regex("[&|<>^%!\"\\r\\n\\u0000]")
+
+        /**
+         * Builds the process command array for launching `claude`, guarding Windows `.cmd`/`.bat`
+         * wrapper invocations against `cmd.exe /c` shell metacharacter injection (BatBadBut).
+         */
+        internal fun buildCommandLine(
+            executablePath: String,
+            hookSettingsFile: Path,
+            resumeTargetId: String?,
+            sessionId: String,
+            extraArgs: List<String>,
+            isWindows: Boolean
+        ): List<String> {
+            val hookPathStr = hookSettingsFile.toAbsolutePath().toString()
+            val isCmdWrapper = isWindows &&
+                (executablePath.endsWith(".cmd", ignoreCase = true) || executablePath.endsWith(".bat", ignoreCase = true))
+
+            val args = buildList {
+                add(executablePath)
+                add("--settings")
+                add(hookPathStr)
+                if (!resumeTargetId.isNullOrBlank()) {
+                    add("--resume")
+                    add(resumeTargetId)
+                } else {
+                    add("--session-id")
+                    add(sessionId)
+                }
+                addAll(extraArgs)
+            }
+
+            if (isCmdWrapper) {
+                for (arg in args) {
+                    if (CMD_META_CHARS.containsMatchIn(arg)) {
+                        throw IllegalArgumentException(
+                            "Unsafe Windows cmd.exe metacharacter detected in launch arguments. " +
+                                "Remove shell metacharacters (& | < > ^ % ! \") or install the native claude.exe binary."
+                        )
+                    }
+                }
+                return listOf("cmd.exe", "/c") + args
+            }
+            return args
+        }
+
         /**
          * Intercepts a bare `Esc` `KEY_PRESSED` event before IntelliJ's `TerminalEscapeKeyListener`
          * can consume it to switch focus to the editor, forwarding `0x1B` directly to Claude Code.

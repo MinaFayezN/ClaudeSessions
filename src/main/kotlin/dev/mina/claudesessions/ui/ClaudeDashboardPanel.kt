@@ -316,17 +316,19 @@ class ClaudeDashboardPanel(
             alignmentX = LEFT_ALIGNMENT
         }
 
-        private val headlineLabel = JBLabel("All caught up").apply {
+        private val headlineLabel = JBLabel("All caught up").disableHtml().apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL).deriveFont(Font.BOLD)
             foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = LEFT_ALIGNMENT
         }
 
-        private val detailLabel = JBLabel("No sessions waiting").apply {
+        private val detailLabel = JBLabel("No sessions waiting").disableHtml().apply {
             font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
             foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = LEFT_ALIGNMENT
         }
+
+        override fun createToolTip(): javax.swing.JToolTip = super.createToolTip().disableHtml()
 
         init {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)

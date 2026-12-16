@@ -17,6 +17,7 @@ import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.ui.content.ContentFactory
 import dev.mina.claudesessions.session.ClaudeSessionManager
 import dev.mina.claudesessions.settings.ClaudeSessionsSettings
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Registers the "Claude Sessions" tool window and synchronizes visibility changes with
@@ -32,7 +33,8 @@ class ClaudeSessionsToolWindowFactory : ToolWindowFactory, DumbAware {
         toolWindow.contentManager.addContent(content)
 
         val sessionManager = ClaudeSessionManager.getInstance(project)
-        handleVisibilityChange(project, toolWindow, panel, sessionManager)
+        val autoStartAttempted = AtomicBoolean(false)
+        handleVisibilityChange(project, toolWindow, panel, sessionManager, autoStartAttempted)
 
         val connection = project.messageBus.connect(panel)
         connection.subscribe(
@@ -40,7 +42,7 @@ class ClaudeSessionsToolWindowFactory : ToolWindowFactory, DumbAware {
             object : ToolWindowManagerListener {
                 override fun stateChanged(toolWindowManager: ToolWindowManager) {
                     if (!toolWindow.isDisposed) {
-                        handleVisibilityChange(project, toolWindow, panel, sessionManager)
+                        handleVisibilityChange(project, toolWindow, panel, sessionManager, autoStartAttempted)
                     }
                 }
             }
@@ -51,14 +53,19 @@ class ClaudeSessionsToolWindowFactory : ToolWindowFactory, DumbAware {
         project: Project,
         toolWindow: ToolWindow,
         panel: ClaudeSessionsPanel,
-        sessionManager: ClaudeSessionManager
+        sessionManager: ClaudeSessionManager,
+        autoStartAttempted: AtomicBoolean
     ) {
         sessionManager.onToolWindowVisibilityChanged(toolWindow.isVisible)
-        if (toolWindow.isVisible && sessionManager.sessions.isEmpty()) {
-            val restored = sessionManager.restorePinnedSessionsOnStartup()
-            if (restored == 0 && ClaudeSessionsSettings.getInstance(project).autoStartFirstSession) {
-                panel.startNewSession()
-            }
+        if (!toolWindow.isVisible || sessionManager.sessions.isNotEmpty()) return
+        if (!ClaudeSessionManager.isProjectTrusted(project)) return
+
+        val restored = sessionManager.restorePinnedSessionsOnStartup()
+        if (restored == 0 &&
+            ClaudeSessionsSettings.getInstance(project).autoStartFirstSession &&
+            autoStartAttempted.compareAndSet(false, true)
+        ) {
+            panel.startNewSession()
         }
     }
 

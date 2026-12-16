@@ -983,7 +983,7 @@ class SessionHeaderBar(
                 HeaderDensity.COMPACT, HeaderDensity.COMFORTABLE -> UIUtil.FontSize.SMALL
                 HeaderDensity.SPACIOUS -> UIUtil.FontSize.NORMAL
             }
-            val titleLabel = JBLabel(session.displayTitle).apply {
+            val titleLabel = JBLabel(session.displayTitle).disableHtml().apply {
                 val baseFont = UIUtil.getLabelFont(titleFontSize)
                 font = if (isActive || snap.status.needsAttention) {
                     baseFont.deriveFont(Font.BOLD)
@@ -1031,7 +1031,7 @@ class SessionHeaderBar(
 
                 if (showSubtitle) {
                     val subFontSize = if (density == HeaderDensity.SPACIOUS) UIUtil.FontSize.SMALL else UIUtil.FontSize.MINI
-                    val sub = JBLabel(buildSubtitleText(System.currentTimeMillis())).apply {
+                    val sub = JBLabel(buildSubtitleText(System.currentTimeMillis())).disableHtml().apply {
                         font = UIUtil.getLabelFont(subFontSize)
                         foreground = when (snap.status) {
                             SessionStatus.WAITING_FOR_ACTION -> SessionStatusStyle.WAITING_COLOR
@@ -1207,6 +1207,8 @@ class SessionHeaderBar(
             val elapsed = SessionStatusStyle.formatElapsed(snap.stateEnteredEpochMs, nowEpochMs)
             return "$base$pinTag · $elapsed"
         }
+
+        override fun createToolTip(): javax.swing.JToolTip = super.createToolTip().disableHtml()
 
         private fun buildTooltip(): String {
             val detail = snap.statusDetail?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
@@ -1788,7 +1790,7 @@ class SessionHeaderBar(
                 SessionStatusStyle.TEXT_SECONDARY
             }
 
-            val titleLabel = JBLabel(value.displayTitle).apply {
+            val titleLabel = JBLabel(value.displayTitle).disableHtml().apply {
                 val baseFont = UIUtil.getLabelFont(UIUtil.FontSize.NORMAL)
                 font = if (isActive || snap.status.needsAttention) baseFont.deriveFont(Font.BOLD) else baseFont
                 foreground = primaryFg
@@ -1830,7 +1832,7 @@ class SessionHeaderBar(
             } else {
                 ""
             }
-            val statusLabel = JBLabel("$statusBase$elapsedPart").apply {
+            val statusLabel = JBLabel("$statusBase$elapsedPart").disableHtml().apply {
                 font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
                 foreground = if (isSelected) {
                     primaryFg

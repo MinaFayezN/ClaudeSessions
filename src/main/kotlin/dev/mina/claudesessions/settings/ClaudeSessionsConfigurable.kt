@@ -8,8 +8,10 @@
  */
 package dev.mina.claudesessions.settings
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -18,15 +20,21 @@ import com.intellij.ui.TitledSeparator
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import dev.mina.claudesessions.session.ClaudeSessionManager
+import dev.mina.claudesessions.ui.disableHtml
 import java.awt.BorderLayout
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
+import javax.swing.SwingUtilities
 
 class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfigurable {
 
@@ -43,6 +51,7 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
 
     // Claude CLI & Terminal
     private var executableField: TextFieldWithBrowseButton? = null
+    private val detectGeneration = AtomicLong(0)
     private var detectedPathLabel: JBLabel? = null
     private var extraArgsField: JBTextField? = null
     private var workingDirField: TextFieldWithBrowseButton? = null
@@ -156,6 +165,13 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
             .addLabeledComponent("Extra CLI arguments:", argsField, 6, false)
             .addLabeledComponent("Working directory (blank = project root):", workDirField, 6, false)
             .addLabeledComponent("Environment variables (KEY=VALUE; ...):", envField, 6, false)
+            .addComponentToRightColumn(
+                JBLabel("Stored locally in .idea/workspace.xml (plaintext, gitignored). Avoid placing long-lived API secrets here.").apply {
+                    font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+                    foreground = UIUtil.getContextHelpForeground()
+                },
+                2
+            )
 
             .addComponent(TitledSeparator("Terminal"), 10)
             .addLabeledComponent("Font size override (0 = follow IDE terminal):", fontSpinner, 4, false)
@@ -180,12 +196,27 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
     }
 
     private fun updateDetectedHint(configuredPath: String) {
-        val label = detectedPathLabel ?: return
-        val resolution = ClaudeCliLocator.resolve(configuredPath = configuredPath)
-        label.text = if (resolution.executablePath != null) {
-            "Resolved: ${resolution.executablePath}"
-        } else {
-            "Claude CLI not found. Install Claude Code or specify its full path above."
+        val label = detectedPathLabel?.disableHtml() ?: return
+        val gen = detectGeneration.incrementAndGet()
+        label.text = "Detecting Claude CLI..."
+        AppExecutorUtil.getAppExecutorService().execute {
+            val resolution = ClaudeCliLocator.resolve(configuredPath = configuredPath)
+            val text = if (resolution.executablePath != null) {
+                "Resolved: ${resolution.executablePath}"
+            } else {
+                "Claude CLI not found. Install Claude Code or specify its full path above."
+            }
+            val updateUi = {
+                if (detectGeneration.get() == gen && detectedPathLabel === label) {
+                    label.text = text
+                }
+            }
+            val app = ApplicationManager.getApplication()
+            if (app != null) {
+                app.invokeLater(updateUi)
+            } else {
+                SwingUtilities.invokeLater(updateUi)
+            }
         }
     }
 
@@ -214,7 +245,13 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
             ClaudeSessionsSettings.clampScrollback(scrollback) != settings.scrollbackLines
     }
 
+    @Throws(ConfigurationException::class)
     override fun apply() {
+        val execText = executableField?.text?.trim() ?: ""
+        val argsText = extraArgsField?.text?.trim() ?: ""
+        val workDirText = workingDirField?.text?.trim() ?: ""
+        validateInputs(execText, argsText, workDirText)
+
         val settings = ClaudeSessionsSettings.getInstance(project)
         settings.headerDensity = (headerDensityCombo?.selectedItem as? HeaderDensity) ?: HeaderDensity.COMFORTABLE
         settings.showStatusSubtitle = showSubtitleCheck?.isSelected ?: true
@@ -225,10 +262,9 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
         settings.autoStartFirstSession = autoStartFirstCheck?.isSelected ?: false
         settings.notifyOnAttention = notifyOnAttentionCheck?.isSelected ?: false
 
-        val execText = executableField?.text?.trim() ?: ""
         settings.claudeExecutablePath = execText
-        settings.extraArguments = extraArgsField?.text?.trim() ?: ""
-        settings.workingDirectory = workingDirField?.text?.trim() ?: ""
+        settings.extraArguments = argsText
+        settings.workingDirectory = workDirText
         settings.environmentVariables = envVarsField?.text?.trim() ?: ""
         settings.fontSizeOverride = (fontSizeSpinner?.value as? Number)?.toInt() ?: 0
         settings.cursorShape = (cursorShapeCombo?.selectedItem as? TerminalCursorOption) ?: TerminalCursorOption.BLOCK
@@ -239,6 +275,44 @@ class ClaudeSessionsConfigurable(private val project: Project) : SearchableConfi
 
         updateDetectedHint(execText)
         ClaudeSessionManager.getInstance(project).notifySettingsChanged()
+    }
+
+    @Throws(ConfigurationException::class)
+    private fun validateInputs(execText: String, argsText: String, workDirText: String) {
+        val userHome = System.getProperty("user.home", "")
+        if (execText.isNotEmpty()) {
+            val expanded = ClaudeCliLocator.expandTilde(execText, userHome)
+            val path = runCatching { Path.of(expanded) }.getOrNull()
+            if (path == null || !path.isAbsolute || !Files.isRegularFile(path)) {
+                throw ConfigurationException("Claude CLI path must be an absolute path to an existing executable file.")
+            }
+        }
+        if (workDirText.isNotEmpty()) {
+            val expanded = ClaudeCliLocator.expandTilde(workDirText, userHome)
+            val path = runCatching { Path.of(expanded) }.getOrNull()
+            if (path == null || !path.isAbsolute || !Files.isDirectory(path)) {
+                throw ConfigurationException("Working directory must be an absolute path to an existing directory.")
+            }
+        }
+        if (hasUnclosedQuote(argsText)) {
+            throw ConfigurationException("Extra CLI arguments contain an unclosed quote.")
+        }
+    }
+
+    private fun hasUnclosedQuote(input: String): Boolean {
+        var inSingle = false
+        var inDouble = false
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            when {
+                ch == '\\' && !inSingle && i + 1 < input.length -> i += 2
+                ch == '\'' && !inDouble -> { inSingle = !inSingle; i++ }
+                ch == '"' && !inSingle -> { inDouble = !inDouble; i++ }
+                else -> i++
+            }
+        }
+        return inSingle || inDouble
     }
 
     override fun reset() {

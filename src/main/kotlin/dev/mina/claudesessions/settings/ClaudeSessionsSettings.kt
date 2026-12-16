@@ -12,6 +12,7 @@ import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
+import com.intellij.openapi.components.StoragePathMacros
 import com.intellij.openapi.project.Project
 import com.jediterm.terminal.CursorShape
 
@@ -61,7 +62,7 @@ enum class TerminalCursorOption(
 @Service(Service.Level.PROJECT)
 @State(
     name = "ClaudeSessionsSettings",
-    storages = [Storage("claudeSessions.xml")]
+    storages = [Storage(StoragePathMacros.WORKSPACE_FILE)]
 )
 class ClaudeSessionsSettings : PersistentStateComponent<ClaudeSessionsSettings.State> {
 
@@ -100,13 +101,22 @@ class ClaudeSessionsSettings : PersistentStateComponent<ClaudeSessionsSettings.S
     private var myState = State()
     private val pinLock = Any()
 
-    override fun getState(): State = myState
+    override fun getState(): State = synchronized(pinLock) {
+        myState.copy(
+            pinnedSessions = myState.pinnedSessions.map { it.copy() }.toMutableList(),
+            recentlyClosedSessions = myState.recentlyClosedSessions.map { it.copy() }.toMutableList()
+        )
+    }
 
     override fun loadState(state: State) {
-        myState = state.copy(
-            fontSizeOverride = clampFontSize(state.fontSizeOverride),
-            scrollbackLines = clampScrollback(state.scrollbackLines)
-        )
+        synchronized(pinLock) {
+            myState = state.copy(
+                fontSizeOverride = clampFontSize(state.fontSizeOverride),
+                scrollbackLines = clampScrollback(state.scrollbackLines),
+                pinnedSessions = state.pinnedSessions.map { it.copy() }.toMutableList(),
+                recentlyClosedSessions = state.recentlyClosedSessions.map { it.copy() }.toMutableList()
+            )
+        }
     }
 
     var showDashboard: Boolean
@@ -277,23 +287,36 @@ class ClaudeSessionsSettings : PersistentStateComponent<ClaudeSessionsSettings.S
             return lines.coerceIn(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES)
         }
 
+        private val ENV_ASSIGNMENT_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*")
+
         /**
          * Parses custom environment variables specified as `KEY=VALUE` pairs separated by
-         * newlines or semicolons. Blank lines and `#` comments are ignored.
+         * newlines (or semicolons when every single-line segment is itself a `KEY=VALUE` entry,
+         * preserving Windows `PATH=C:\a;C:\b` values). Blank lines and `#` comments are ignored.
          */
         fun parseEnvironmentVariables(raw: String): Map<String, String> {
             if (raw.isBlank()) return emptyMap()
             val result = LinkedHashMap<String, String>()
-            val entries = raw.split('\n', ';')
-            for (entry in entries) {
-                val trimmed = entry.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-                val eq = trimmed.indexOf('=')
-                if (eq <= 0) continue
-                val key = trimmed.substring(0, eq).trim()
-                val value = trimmed.substring(eq + 1).trim()
-                if (key.isNotEmpty()) {
-                    result[key] = value
+            for (line in raw.split('\n', '\r')) {
+                val trimmedLine = line.trim()
+                if (trimmedLine.isEmpty() || trimmedLine.startsWith("#")) continue
+                val semiParts = trimmedLine.split(';')
+                val nonBlankParts = semiParts.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+                val entries = if (nonBlankParts.size > 1 && nonBlankParts.all { ENV_ASSIGNMENT_REGEX.matches(it) }) {
+                    semiParts
+                } else {
+                    listOf(trimmedLine)
+                }
+                for (entry in entries) {
+                    val trimmed = entry.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                    val eq = trimmed.indexOf('=')
+                    if (eq <= 0) continue
+                    val key = trimmed.substring(0, eq).trim()
+                    val value = trimmed.substring(eq + 1).trim()
+                    if (key.isNotEmpty()) {
+                        result[key] = value
+                    }
                 }
             }
             return result

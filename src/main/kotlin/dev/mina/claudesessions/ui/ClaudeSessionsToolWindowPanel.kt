@@ -560,7 +560,7 @@ class ClaudeSessionsPanel(
             foreground = SessionStatusStyle.TEXT_PRIMARY
             alignmentX = Component.CENTER_ALIGNMENT
         }
-        val detail = JBLabel(reason).apply {
+        val detail = JBLabel(reason).disableHtml().apply {
             foreground = SessionStatusStyle.TEXT_SECONDARY
             alignmentX = Component.CENTER_ALIGNMENT
         }

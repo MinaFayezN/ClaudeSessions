@@ -42,4 +42,20 @@ class OscTitleExtractorTest {
         assertEquals(32, titles[0].length)
         assertTrue(titles[0].endsWith("…"))
     }
+
+    @Test
+    fun stripsControlAndUnicodeBidiOverrideCharactersAndHandlesDoubleEsc() {
+        val titles = mutableListOf<String>()
+        val extractor = OscTitleExtractor { titles.add(it) }
+
+        val input = "\u001B]0;Safe\u202ETitle\u0001\u007F\u001B\u001B]2;Recovered\u0007"
+        val chars = input.toCharArray()
+        extractor.feed(chars, 0, chars.size)
+
+        // First OSC was aborted by ESC ESC ], second OSC succeeded
+        assertEquals(listOf("Recovered"), titles)
+
+        // Direct sanitizeTitle check for BiDi & ISO control stripping
+        assertEquals("SafeTitle", OscTitleExtractor.sanitizeTitle("Safe\u202E\u2066\u0000\u001FTitle"))
+    }
 }

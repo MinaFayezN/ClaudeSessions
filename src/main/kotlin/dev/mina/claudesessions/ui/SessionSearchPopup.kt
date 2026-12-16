@@ -347,7 +347,7 @@ object SessionSearchPopup {
             border = JBUI.Borders.empty(10, 12, 10, 12)
             cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
 
-            val titleLabel = JBLabel(hit.title).apply {
+            val titleLabel = JBLabel(hit.title).disableHtml().apply {
                 font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL).deriveFont(Font.BOLD)
                 foreground = SessionStatusStyle.TEXT_PRIMARY
             }
@@ -418,7 +418,7 @@ object SessionSearchPopup {
                 val promptPreview = hit.promptPreview
                 if (!promptPreview.isNullOrBlank()) {
                     add(Box.createVerticalStrut(JBUI.scale(2)))
-                    val previewLabel = JBLabel(promptPreview).apply {
+                    val previewLabel = JBLabel(promptPreview).disableHtml().apply {
                         font = UIUtil.getLabelFont(UIUtil.FontSize.MINI)
                         foreground = SessionStatusStyle.TEXT_SECONDARY
                         alignmentX = Component.LEFT_ALIGNMENT
@@ -446,7 +446,7 @@ object SessionSearchPopup {
                     if (hit.isArchived) add("archived")
                     hit.cwd?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
-                val metaLabel = JBLabel(metaParts.joinToString("  ·  ")).apply {
+                val metaLabel = JBLabel(metaParts.joinToString("  ·  ")).disableHtml().apply {
                     font = Font(Font.MONOSPACED, Font.PLAIN, JBUI.scaleFontSize(11f))
                     foreground = SessionStatusStyle.TEXT_SECONDARY
                     alignmentX = Component.LEFT_ALIGNMENT
@@ -502,17 +502,28 @@ object SessionSearchPopup {
     }
 
     internal fun formatHighlightedSnippetHtml(snippet: String, matchedTerm: String?): String {
-        val escaped = StringUtil.escapeXmlEntities(snippet)
         if (matchedTerm.isNullOrBlank()) {
-            return "<html>$escaped</html>"
+            return "<html>${StringUtil.escapeXmlEntities(snippet)}</html>"
         }
         val accent = SessionStatusStyle.RUNNING_COLOR
         val accentHex = "#%02X%02X%02X".format(accent.red, accent.green, accent.blue)
-        val escapedTerm = StringUtil.escapeXmlEntities(matchedTerm)
-        val regex = Regex(Regex.escape(escapedTerm), RegexOption.IGNORE_CASE)
-        val highlighted = regex.replace(escaped) { mr ->
-            "<b style='color:$accentHex;'>${mr.value}</b>"
+        val regex = Regex(Regex.escape(matchedTerm), RegexOption.IGNORE_CASE)
+        val sb = StringBuilder(snippet.length + 64)
+        sb.append("<html>")
+        var cursor = 0
+        for (match in regex.findAll(snippet)) {
+            if (match.range.first > cursor) {
+                sb.append(StringUtil.escapeXmlEntities(snippet.substring(cursor, match.range.first)))
+            }
+            sb.append("<b style='color:").append(accentHex).append(";'>")
+            sb.append(StringUtil.escapeXmlEntities(match.value))
+            sb.append("</b>")
+            cursor = match.range.last + 1
         }
-        return "<html>$highlighted</html>"
+        if (cursor < snippet.length) {
+            sb.append(StringUtil.escapeXmlEntities(snippet.substring(cursor)))
+        }
+        sb.append("</html>")
+        return sb.toString()
     }
 }

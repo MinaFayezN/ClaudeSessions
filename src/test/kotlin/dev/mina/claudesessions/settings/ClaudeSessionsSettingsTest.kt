@@ -97,4 +97,31 @@ class ClaudeSessionsSettingsTest {
         assertEquals(3000L, timestamps["sess-a"])
         assertEquals("First Updated", settings.recentlyClosedTitles()["sess-a"])
     }
+
+    @Test
+    fun persistsSettingsInUserLocalWorkspaceFile() {
+        val stateAnnotation = ClaudeSessionsSettings::class.java.getAnnotation(com.intellij.openapi.components.State::class.java)
+        assertEquals(1, stateAnnotation.storages.size)
+        assertEquals(com.intellij.openapi.components.StoragePathMacros.WORKSPACE_FILE, stateAnnotation.storages[0].value)
+    }
+
+    @Test
+    fun preservesSemicolonsInsideWindowsPathEnvValue() {
+        val parsed = ClaudeSessionsSettings.parseEnvironmentVariables("""PATH=C:\Tools\bin;C:\Node\bin""")
+        assertEquals(mapOf("PATH" to """C:\Tools\bin;C:\Node\bin"""), parsed)
+    }
+
+    @Test
+    fun getStateReturnsSnapshotIsolatedFromConcurrentMutations() {
+        val settings = ClaudeSessionsSettings()
+        settings.setPin("uuid-1", "One", PinMode.PERMANENT)
+        settings.recordClosedSession("uuid-2", "Two", closedAtEpochMs = 5000L)
+
+        val snapshot = settings.state
+        settings.setPin("uuid-3", "Three", PinMode.ONCE)
+        settings.recordClosedSession("uuid-4", "Four", closedAtEpochMs = 6000L)
+
+        assertEquals(1, snapshot.pinnedSessions.size)
+        assertEquals(1, snapshot.recentlyClosedSessions.size)
+    }
 }

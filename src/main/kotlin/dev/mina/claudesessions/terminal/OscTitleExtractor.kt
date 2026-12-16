@@ -92,11 +92,17 @@ class OscTitleExtractor(
             }
 
             State.OSC_BODY_ESC -> {
-                if (ch == '\\') {
-                    emitCurrentTitle()
-                    state = State.NORMAL
-                } else {
-                    state = State.NORMAL
+                when (ch) {
+                    '\\' -> {
+                        emitCurrentTitle()
+                        state = State.NORMAL
+                    }
+                    '\u001B' -> {
+                        state = State.ESC
+                    }
+                    else -> {
+                        state = State.NORMAL
+                    }
                 }
             }
         }
@@ -116,9 +122,17 @@ class OscTitleExtractor(
         private const val SPINNER_AND_GLYPH_PREFIX = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✳⠐⠂⠄⠈⠠•●○◦✦✧★☆⚡🤖 "
 
         internal fun sanitizeTitle(raw: String): String? {
-            val trimmed = raw
-                .replace('\r', ' ')
-                .replace('\n', ' ')
+            val stripped = buildString(raw.length) {
+                for (ch in raw) {
+                    when {
+                        ch == '\r' || ch == '\n' -> append(' ')
+                        ch.isISOControl() -> Unit
+                        Character.getType(ch) == Character.FORMAT.toInt() -> Unit
+                        else -> append(ch)
+                    }
+                }
+            }
+            val trimmed = stripped
                 .trim()
                 .trimStart { it in SPINNER_AND_GLYPH_PREFIX }
                 .trim()

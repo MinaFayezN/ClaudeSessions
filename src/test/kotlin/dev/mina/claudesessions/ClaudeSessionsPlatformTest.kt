@@ -572,4 +572,61 @@ class ClaudeSessionsPlatformTest : BasePlatformTestCase() {
             Disposer.dispose(headerBar)
         }
     }
+
+    fun testSecurityNotificationEscapingAndInvalidResumeRejection() {
+        val escaped = ClaudeSessionManager.formatNotificationContent(
+            "<html><img src=\"http://evil.invalid\">",
+            "<a href=\"http://phish.invalid\">Click</a>"
+        )
+        assertFalse(escaped.contains("<html"))
+        assertFalse(escaped.contains("<img"))
+        assertFalse(escaped.contains("<a "))
+        assertTrue(escaped.contains("&lt;html&gt;"))
+        assertTrue(escaped.contains("&lt;a href="))
+
+        val manager = ClaudeSessionManager.getInstance(project)
+        val result = manager.createSession(resumeTargetId = "123&calc.exe")
+        assertTrue(result is ClaudeSessionManager.CreateSessionResult.StartFailed)
+    }
+
+    fun testHeaderBarDisablesHtmlOnUntrustedSessionTitleAndTooltip() {
+        val manager = ClaudeSessionManager.getInstance(project)
+        val evil = ClaudeSession(project, "<html><img src=\"http://evil.invalid\">", id = "evil-1", testComponentOverride = JPanel())
+        manager.registerTestSession(evil, select = true)
+        val headerBar = SessionHeaderBar(
+            project = project,
+            onSelectSession = {},
+            onNewSession = {},
+            onRecentSessions = {},
+            onSearchSessions = {},
+            onResumeSession = {},
+            onToggleDashboard = {},
+            onPinSession = { _, _ -> },
+            onUnpinSession = {},
+            onCloseSession = {},
+            onCloseExitedSessions = {},
+            onCloseIdleSessions = {},
+            onRestartSession = {},
+            onRenameSession = { _, _ -> },
+            onJumpToStatus = {}
+        )
+        try {
+            headerBar.updateSessions(listOf(evil), evil.id, manager.attentionSummary())
+            val labels = collectAllLabels(headerBar)
+            val titleLabel = labels.firstOrNull { it.text == "<html><img src=\"http://evil.invalid\">" }
+            assertNotNull("Expected evil title label to render literal text", titleLabel)
+            assertEquals(true, titleLabel!!.getClientProperty("html.disable"))
+        } finally {
+            Disposer.dispose(headerBar)
+        }
+    }
+
+    private fun collectAllLabels(root: java.awt.Container): List<javax.swing.JLabel> {
+        val out = mutableListOf<javax.swing.JLabel>()
+        for (child in root.components) {
+            if (child is javax.swing.JLabel) out.add(child)
+            if (child is java.awt.Container) out.addAll(collectAllLabels(child))
+        }
+        return out
+    }
 }

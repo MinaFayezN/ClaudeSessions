@@ -121,8 +121,41 @@ class ClaudeCliLocatorTest {
         assertEquals("abc-123-def", ClaudeCliLocator.normalizeResumeId("--resume abc-123-def"))
         assertEquals("abc-123-def", ClaudeCliLocator.normalizeResumeId("claude -r abc-123-def"))
         assertEquals("my sprint session", ClaudeCliLocator.normalizeResumeId("""claude --resume "my sprint session""""))
+        assertEquals("abc-123-def", ClaudeCliLocator.normalizeResumeId("claude --resume=abc-123-def"))
         assertNull(ClaudeCliLocator.normalizeResumeId(""))
         assertNull(ClaudeCliLocator.normalizeResumeId("   "))
         assertNull(ClaudeCliLocator.normalizeResumeId("--resume"))
+        assertNull(ClaudeCliLocator.normalizeResumeId("claude --resume"))
+        // Reject Windows/POSIX shell metacharacters and path traversal
+        assertNull(ClaudeCliLocator.normalizeResumeId("123&calc.exe"))
+        assertNull(ClaudeCliLocator.normalizeResumeId("claude --resume 123|whoami"))
+        assertNull(ClaudeCliLocator.normalizeResumeId("id^%TEMP%"))
+        assertNull(ClaudeCliLocator.normalizeResumeId("../etc/passwd"))
+        assertNull(ClaudeCliLocator.normalizeResumeId("id;rm -rf /"))
+    }
+
+    @Test
+    fun rejectsRelativeConfiguredPathAndRelativePathEntries() {
+        val tempDir = Files.createTempDirectory("claude-cli-rel-test")
+        try {
+            val relResult = ClaudeCliLocator.resolve(
+                configuredPath = "./claude",
+                env = emptyMap(),
+                userHome = tempDir.toString(),
+                isWindows = false
+            )
+            assertNull(relResult.executablePath)
+
+            // Relative "." in PATH must be skipped
+            val pathResult = ClaudeCliLocator.resolve(
+                configuredPath = "",
+                env = mapOf("PATH" to ".:bin"),
+                userHome = tempDir.resolve("no-home").toString(),
+                isWindows = false
+            )
+            assertEquals(false, pathResult.searchedLocations.any { it == "./claude" || it == "bin/claude" })
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
     }
 }
